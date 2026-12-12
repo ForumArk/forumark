@@ -82,6 +82,10 @@ enum Cmd {
         /// Shown on the archive's front page and on pages that weren't preserved.
         #[arg(long)]
         see_also: Option<String>,
+        /// Another host name the same forum was served under, e.g. echochamber.me
+        /// (repeatable). Links to it inside posts then point into the archive too.
+        #[arg(long)]
+        also_host: Vec<String>,
         /// Removal requests to apply: a text file with lines like "thread 123", "post 456",
         /// "user 78", "anonymize 78" or a pasted archive link. Applied on every build.
         #[arg(long)]
@@ -107,9 +111,10 @@ enum WaybackCmd {
     /// Step 1: list captured thread and forum pages (resumable).
     List {
         /// Forum host, e.g. forums.rpgmakerweb.com. Include the board's folder if it
-        /// lives in one, e.g. example.com/phpBB2
-        #[arg(long)]
-        host: String,
+        /// lives in one, e.g. example.com/phpBB2. Repeatable for a forum that was served
+        /// under several host names with the same thread numbers: their pages merge.
+        #[arg(long, required = true)]
+        host: Vec<String>,
         /// Forum software, to know which addresses hold threads (auto = try all).
         #[arg(long, value_enum, default_value_t = Software::Auto)]
         software: Software,
@@ -186,7 +191,7 @@ fn main() -> Result<()> {
             }
             println!("imported {threads} thread page(s), {forums} forum page(s); skipped {skipped}");
         }
-        Cmd::Build { out, origin, title, base, contact, removal_url, privacy_url, about_url, notice, threads_per_page, no_search, search_chunk, public_url, collection, see_also, removals, site_name, og_image } => {
+        Cmd::Build { out, origin, title, base, contact, removal_url, privacy_url, about_url, notice, threads_per_page, no_search, search_chunk, public_url, collection, see_also, also_host, removals, site_name, og_image } => {
             let collections = collection.iter().map(|c| forumark::site::Collection::parse(c)).collect::<Result<Vec<_>>>()?;
             let store = Store::open(&cli.db)?;
             let opts = forumark::site::BuildOptions {
@@ -212,6 +217,7 @@ fn main() -> Result<()> {
                         _ => Err(anyhow::anyhow!("--see-also must look like \"Name|https://...\"")),
                     })
                     .transpose()?,
+                also_hosts: also_host,
                 site_name,
                 og_image,
                 removals: match &removals {
@@ -237,7 +243,11 @@ fn main() -> Result<()> {
         Cmd::Wayback(WaybackCmd::List { host, software, batch, prefix, until }) => {
             let until = until.as_deref().map(forumark::wayback::parse_until).transpose()?;
             let mut store = Store::open(&cli.db)?;
-            let prefixes = if prefix.is_empty() { forumark::wayback::default_prefixes(&host, software) } else { prefix };
+            let prefixes = if prefix.is_empty() {
+                host.iter().flat_map(|h| forumark::wayback::default_prefixes(h, software)).collect()
+            } else {
+                prefix
+            };
             let r = forumark::wayback::list(&mut store, &prefixes, batch, until.as_deref(), |prefix, rows| {
                 eprintln!("{prefix}: {rows} capture rows read so far");
             })?;

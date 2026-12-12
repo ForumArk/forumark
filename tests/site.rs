@@ -34,6 +34,7 @@ fn options(out: &std::path::Path) -> BuildOptions {
         public_url: Some("https://archive.example.org".into()),
         collections: vec![Collection::parse("plugins|Plugins & Scripts|12=MZ plugins,999").unwrap()],
         see_also: Some(("Other Archive".into(), "https://other.example/".into())),
+        also_hosts: vec![],
         removals: Removals::default(),
         site_name: Some("Forum Ark".into()),
         og_image: Some("https://archive.example.org/assets/og.png".into()),

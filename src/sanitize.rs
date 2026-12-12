@@ -33,6 +33,9 @@ pub struct LinkContext {
     /// Folder the forum software lives in (`/` or e.g. `/phpBB2/`), for relative
     /// phpBB links such as `./viewtopic.php?t=1`.
     pub board_dir: String,
+    /// Other host names the same forum was served under (e.g. `echochamber.me` for the
+    /// xkcd forums). Links to them are treated like links to `origin`.
+    pub also_hosts: Vec<String>,
 }
 
 /// What the site builder generates pages for.
@@ -59,8 +62,13 @@ impl LinkContext {
     fn is_forum_url(&self, url: &str) -> bool {
         let rest = url.split("://").nth(1).unwrap_or("");
         let host = rest.split('/').next().unwrap_or("");
-        let h = self.host();
-        host == h || host == format!("www.{h}") || h == format!("www.{host}")
+        let host = host.rsplit_once('@').map_or(host, |(_, h)| h); // drop user:pass@
+        let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase(); // drop :80
+        let bare = host.strip_prefix("www.").unwrap_or(&host);
+        std::iter::once(self.host())
+            .chain(self.also_hosts.iter().map(String::as_str))
+            .map(|h| h.split('/').next().unwrap_or(h).to_ascii_lowercase())
+            .any(|h| h.strip_prefix("www.").unwrap_or(&h) == bare)
     }
 
     /// Archive-local href for a forum path, if the archive has a page for it.
@@ -269,7 +277,7 @@ mod tests {
     use super::*;
 
     fn ctx() -> LinkContext {
-        LinkContext { origin: "https://forums.example.com".into(), base: "/rm/".into(), known: None, board_dir: "/".into() }
+        LinkContext { origin: "https://forums.example.com".into(), base: "/rm/".into(), known: None, board_dir: "/".into(), also_hosts: vec![] }
     }
 
     #[test]
@@ -362,6 +370,29 @@ mod tests {
             "https://web.archive.org/web/2im_/http://i.imgur.com/a.png"
         );
         assert_eq!(c.rewrite("#post-5", false), "#post-5");
+    }
+
+    #[test]
+    fn links_to_other_hosts_of_the_same_forum_stay_in_the_archive() {
+        let mut known = KnownPages { per_page: 40, ..Default::default() };
+        known.threads.insert(9, 2);
+        let c = LinkContext {
+            origin: "https://forums.xkcd.com".into(),
+            also_hosts: vec!["fora.xkcd.com".into(), "echochamber.me".into()],
+            known: Some(Arc::new(known)),
+            ..ctx()
+        };
+        assert_eq!(c.rewrite("http://echochamber.me/viewtopic.php?f=7&t=9", false), "/rm/threads/9/");
+        assert_eq!(c.rewrite("http://www.echochamber.me:80/viewtopic.php?t=9&start=40", false), "/rm/threads/9/page-2/");
+        assert_eq!(c.rewrite("https://fora.xkcd.com/viewtopic.php?t=9", false), "/rm/threads/9/");
+        assert_eq!(c.rewrite("http://forums.xkcd.com/viewtopic.php?t=9", false), "/rm/threads/9/");
+        // Not saved: to the Wayback Machine, under the host the link used.
+        assert_eq!(
+            c.rewrite("http://echochamber.me/viewtopic.php?t=10", false),
+            "https://web.archive.org/web/2/http://echochamber.me/viewtopic.php?t=10"
+        );
+        // Other xkcd.com pages are not the forum.
+        assert_eq!(c.rewrite("https://xkcd.com/927/", false), "https://xkcd.com/927/");
     }
 
     #[test]
