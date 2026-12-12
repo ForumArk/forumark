@@ -72,6 +72,8 @@ pub struct BuildOptions {
     /// Another, more complete archive of the same forum: (name, address). When set,
     /// the archive's front page and its "not preserved" pages point visitors there.
     pub see_also: Option<(String, String)>,
+    /// Other host names the forum was served under; links to them count as forum links.
+    pub also_hosts: Vec<String>,
     /// Removal requests: content left out of the site (see `removals`).
     pub removals: Removals,
     /// Name of the whole website, added to page titles and link previews.
@@ -924,6 +926,7 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
             base: opts.base.clone(),
             known: Some(std::sync::Arc::new(known)),
             board_dir,
+            also_hosts: opts.also_hosts.clone(),
         },
         forums,
         thread_counts,
