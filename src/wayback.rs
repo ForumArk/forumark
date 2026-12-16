@@ -129,6 +129,9 @@ pub fn capture_key(url: &str) -> Option<String> {
     if let Some(key) = smf_capture_key(raw) {
         return key;
     }
+    if let Some(key) = ipb_capture_key(raw) {
+        return key;
+    }
     // Real query strings (not the XenForo 1 `index.php?route` form) mean filtered
     // or sorted listings, reply forms, etc. Skip them.
     let after_host = raw.split("://").nth(1).unwrap_or(raw);
@@ -220,6 +223,47 @@ fn smf_capture_key(raw: &str) -> Option<Option<String>> {
     })
 }
 
+/// IPB keys, same shapes as phpBB (`/threads/<t>[/page-N|/start-N]`, `/forums/<f>…`,
+/// `/posts/<p>`). `None` = not an IPB address; `Some(None)` = an IPB variant we skip
+/// (sorted or filtered lists, previews, report/share forms, print view, ...).
+fn ipb_capture_key(raw: &str) -> Option<Option<String>> {
+    use crate::urls::{IpbLink, ipb_link, ipb_parts};
+    let link = ipb_link(raw)?;
+    let parts = ipb_parts(raw)?;
+    let ok = |k: &str, v: &str| match k {
+        "page" | "st" | "p" | "pid" | "comment" | "showtopic" | "showforum" | "t" | "f" | "s" => true,
+        "act" => matches!(v.to_ascii_lowercase().as_str(), "st" | "sf"),
+        "do" => v.eq_ignore_ascii_case("findComment"),
+        "view" => v.eq_ignore_ascii_case("findpost"),
+        "tab" => v == "comments",
+        "mode" => v == "linear",
+        // IPB 3 board pages link their own defaults.
+        "prune_day" => v == "100",
+        "sort_by" => v == "Z-A",
+        "sort_key" => v == "last_post",
+        "topicfilter" => v == "all",
+        k => k.starts_with("utm_"),
+    };
+    if !parts.params.iter().all(|(k, v)| ok(k, v)) {
+        return Some(None);
+    }
+    let key = |route: &str, id: i64, page: u32, start: u32| {
+        if page > 1 {
+            format!("/{route}/{id}/page-{page}")
+        } else if start > 0 {
+            format!("/{route}/{id}/start-{start}")
+        } else {
+            format!("/{route}/{id}")
+        }
+    };
+    Some(match link {
+        IpbLink::Topic { id, page, start } => Some(key("threads", id, page, start)),
+        IpbLink::Forum { id, page, start } => Some(key("forums", id, page, start)),
+        IpbLink::Post { id } => Some(format!("/posts/{id}")),
+        IpbLink::Member { .. } => None,
+    })
+}
+
 fn client(timeout_secs: u64) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
@@ -279,11 +323,22 @@ pub fn default_prefixes(host: &str, software: Software) -> Vec<String> {
         format!("{host}/index.php/topic,"),
         format!("{host}/index.php/board,"),
     ];
+    let ipb = [
+        format!("{host}/topic/"),
+        format!("{host}/forum/"),
+        format!("{host}/index.php?showtopic="),
+        format!("{host}/index.php?showforum="),
+        format!("{host}/index.php?/topic/"),
+        format!("{host}/index.php?/forum/"),
+        format!("{host}/?showtopic="),
+        format!("{host}/?showforum="),
+    ];
     match software {
         Software::Xenforo => xenforo.to_vec(),
         Software::Phpbb => phpbb.to_vec(),
         Software::Smf => smf.to_vec(),
-        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).collect(),
+        Software::Ipb => ipb.to_vec(),
+        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).collect(),
     }
 }
 
@@ -664,6 +719,28 @@ mod tests {
         assert_eq!(capture_key("https://f.com/viewtopic.php?t=9&postorder=desc"), None);
         assert_eq!(capture_key("https://f.com/viewtopic.php"), None);
         assert_eq!(capture_key("https://f.com/memberlist.php?mode=viewprofile&u=3"), None);
+    }
+
+    #[test]
+    fn ipb_keys() {
+        assert_eq!(capture_key("http://www.f.com:80/topic/2200-greetings/").as_deref(), Some("/threads/2200"));
+        assert_eq!(capture_key("http://f.com/topic/21276-x/page-5").as_deref(), Some("/threads/21276/page-5"));
+        assert_eq!(capture_key("https://f.com/topic/14302-x/?page=7").as_deref(), Some("/threads/14302/page-7"));
+        assert_eq!(capture_key("https://f.com/topic/14302-x/?page=7&tab=comments").as_deref(), Some("/threads/14302/page-7"));
+        assert_eq!(capture_key("http://f.com/topic/1-x/page__st__40").as_deref(), Some("/threads/1/start-40"));
+        assert_eq!(capture_key("http://f.com/topic/1-x/page__pid__9#entry9").as_deref(), Some("/posts/9"));
+        assert_eq!(capture_key("https://f.com/topic/1-x/?preview=1").as_deref(), None);
+        assert_eq!(capture_key("https://f.com/topic/1-x/?do=email&comment=5").as_deref(), None);
+        assert_eq!(capture_key("https://f.com/topic/1-x/?do=reportComment&comment=5").as_deref(), None);
+        assert_eq!(capture_key("http://f.com:80/?showtopic=139&st=40").as_deref(), Some("/threads/139/start-40"));
+        assert_eq!(capture_key("http://f.com/index.php?showtopic=139&mode=threaded").as_deref(), None);
+        assert_eq!(capture_key("http://f.com/index.php?showforum=12&prune_day=100&sort_by=Z-A&sort_key=last_post&topicfilter=all&st=30").as_deref(), Some("/forums/12/start-30"));
+        assert_eq!(capture_key("http://f.com/forum/10-general/?sort_key=views").as_deref(), None);
+        assert_eq!(capture_key("http://f.com/forum/10-general/page-12").as_deref(), Some("/forums/10/page-12"));
+        assert_eq!(capture_key("https://f.com/profile/7-bob/").as_deref(), None);
+        // Other software keeps its keys.
+        assert_eq!(capture_key("https://f.com/threads/a.12/page-2").as_deref(), Some("/threads/12/page-2"));
+        assert_eq!(capture_key("https://f.com/forum/viewtopic.php?t=5").as_deref(), Some("/threads/5"));
     }
 
     #[test]

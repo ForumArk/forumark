@@ -13,7 +13,7 @@ use std::sync::Arc;
 use crate::embeds::embeds_to_links;
 use crate::tidy::{smilies_to_emoji, staff_notes};
 
-use crate::urls::{PhpbbLink, SmfLink, id_after, normalize_path, page_number, phpbb_link, smf_link, strip_wayback};
+use crate::urls::{IpbLink, PhpbbLink, SmfLink, id_after, ipb_entry, ipb_link, normalize_path, page_number, phpbb_link, smf_link, strip_wayback};
 
 /// Archive href for a route/id/page, e.g. `/rm/threads/4242/page-2/`.
 pub fn local_href(base: &str, route: &str, id: i64, page: u32) -> String {
@@ -167,6 +167,32 @@ impl LinkContext {
         }
     }
 
+    /// Archive-local href for an IPB link (`#entryN` / `#comment-N` fragments name a post).
+    fn local_ipb(&self, link: IpbLink, entry: Option<i64>) -> Option<String> {
+        if let Some(href) = entry.and_then(|p| self.post_href(p)) {
+            return Some(href);
+        }
+        match link {
+            IpbLink::Topic { id, page, start } => {
+                if page > 1 {
+                    let known = self.known.as_deref();
+                    if let Some(k) = known {
+                        match k.threads.get(&id) {
+                            Some(&pages) if page <= pages => {}
+                            Some(_) => return Some(local_href(&self.base, "threads", id, 1)),
+                            None => return None,
+                        }
+                    }
+                    return Some(local_href(&self.base, "threads", id, page));
+                }
+                self.local_phpbb(PhpbbLink::Topic { id, start })
+            }
+            IpbLink::Post { id } => self.post_href(id),
+            IpbLink::Forum { id, .. } => self.local_phpbb(PhpbbLink::Forum { id, start: 0 }),
+            IpbLink::Member { id } => self.local_phpbb(PhpbbLink::Member { id }),
+        }
+    }
+
     /// Original-forum URL of page `page` of a thread whose page-1 URL is `thread_url`.
     pub fn original_page(&self, thread_url: &str, page: u32) -> String {
         if page <= 1 {
@@ -176,6 +202,11 @@ impl LinkContext {
         if let Some(base) = thread_url.strip_suffix(".0").filter(|b| b.contains("?topic=")) {
             let per_page = self.known.as_deref().map_or(0, |k| k.per_page);
             return if per_page > 0 { format!("{base}.{}", (page - 1) * per_page) } else { thread_url.to_string() };
+        }
+        // IPB 1/2: ?showtopic=12 → ?showtopic=12&st=40
+        if thread_url.contains("showtopic=") {
+            let per_page = self.known.as_deref().map_or(0, |k| k.per_page);
+            return if per_page > 0 { format!("{thread_url}&st={}", (page - 1) * per_page) } else { thread_url.to_string() };
         }
         if thread_url.contains("viewtopic.php") {
             let per_page = self.known.as_deref().map_or(0, |k| k.per_page);
@@ -228,6 +259,12 @@ impl LinkContext {
                         SmfLink::Member { id } => PhpbbLink::Member { id },
                     };
                     if let Some(local) = self.local_phpbb(as_phpbb) {
+                        return local;
+                    }
+                    return self.wayback(&absolute, false);
+                }
+                if let Some(link) = ipb_link(&absolute) {
+                    if let Some(local) = self.local_ipb(link, ipb_entry(value)) {
                         return local;
                     }
                     return self.wayback(&absolute, false);

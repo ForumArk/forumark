@@ -1,5 +1,6 @@
 //! Forum-software parsers. Each turns one HTML page into the normalized model.
 
+pub mod ipb;
 pub mod phpbb;
 pub mod smf;
 pub mod xenforo;
@@ -19,6 +20,8 @@ pub enum Software {
     Phpbb,
     /// SMF (Simple Machines Forum) 1.x and 2.x.
     Smf,
+    /// Invision Power Board 1.x-4.x (Invision Community).
+    Ipb,
 }
 
 /// Parse a page with the given (or detected) parser.
@@ -27,12 +30,15 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
         Software::Xenforo => xenforo::parse(html, url),
         Software::Phpbb => phpbb::parse(html, url),
         Software::Smf => smf::parse(html, url),
+        Software::Ipb => ipb::parse(html, url),
         Software::Auto => {
             let doc = Html::parse_document(html);
             // Structural XenForo markers first, then phpBB, then the looser XenForo check
             // (a phpBB post that merely mentions "XenForo" must stay phpBB).
             if xenforo::detect_strong(&doc) {
                 xenforo::parse(html, url)
+            } else if ipb::detect(&doc) {
+                ipb::parse(html, url)
             } else if phpbb::detect(&doc) {
                 phpbb::parse(html, url)
             } else if smf::detect(&doc) {
