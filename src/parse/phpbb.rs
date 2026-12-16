@@ -428,6 +428,11 @@ pub fn parse_date(s: &str) -> Option<String> {
         "%d.%m.%Y %H:%M",
         "%d/%m/%Y %H:%M",
         "%m/%d/%Y %I:%M %p",
+        // IPB 2/3 ("Dec 2 2007, 09:34 PM", "15 September 2013 04:13 AM")
+        "%b %d %Y, %I:%M %p",
+        "%B %d %Y, %I:%M %p",
+        "%d %B %Y %I:%M %p",
+        "%B %d %Y %I:%M %p",
     ];
     for f in FORMATS {
         if let Ok(d) = NaiveDateTime::parse_from_str(s, f) {

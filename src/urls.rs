@@ -258,6 +258,219 @@ pub fn smf_link(url: &str) -> Option<SmfLink> {
     None
 }
 
+/// A link to an Invision Power Board (IPB) page. IPB 3 and 4 use "friendly" paths
+/// (`/topic/12-title/page-2`, `/forum/3-board/`, `/user/7-name/`, `/profile/7-name/`),
+/// also behind `index.php?/topic/...` when URL rewriting was off; IPB 1 and 2 use
+/// queries (`index.php?showtopic=12&st=20`, `?showforum=3`, `?showuser=7`, `act=ST&t=12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IpbLink {
+    /// A topic page: `page` (1-based page number) or `start` (post offset, IPB 2 and early 3).
+    Topic { id: i64, page: u32, start: u32 },
+    /// A link that opens the page holding one post.
+    Post { id: i64 },
+    Forum { id: i64, page: u32, start: u32 },
+    Member { id: i64 },
+}
+
+/// Parts of an IPB address: the friendly path (if any), and the query parameters.
+pub struct IpbParts {
+    /// Path segments after the host (friendly form), e.g. `["topic", "12-title", "page-2"]`.
+    pub segments: Vec<String>,
+    /// Lower-cased query keys with their values, `&amp;` decoded.
+    pub params: Vec<(String, String)>,
+    /// Folder of the script / friendly root, e.g. `/` or `/forums/`.
+    pub dir: String,
+    /// `index.php?/` prefix when URL rewriting was off (`/forums/index.php?`), else empty.
+    pub script_prefix: String,
+    /// Friendly route index in `segments`, if any.
+    route_at: Option<usize>,
+}
+
+const IPB_ROUTES: [&str; 4] = ["topic", "forum", "user", "profile"];
+
+fn leading_id(seg: &str) -> Option<i64> {
+    let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let rest = &seg[digits.len()..];
+    if digits.is_empty() || !(rest.is_empty() || rest.starts_with('-')) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Split an IPB address. `None` for empty input.
+pub fn ipb_parts(url: &str) -> Option<IpbParts> {
+    let url = strip_wayback(url.trim()).replace("&amp;", "&");
+    let url = url.split('#').next().unwrap_or("");
+    // Site-relative path + query.
+    let rel = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+        None => url,
+    };
+    let (path, query) = rel.split_once('?').unwrap_or((rel, ""));
+    let mut script_prefix = String::new();
+    let (friendly, query) = if let Some(q) = query.strip_prefix('/') {
+        // index.php?/topic/12-x/&page=2 (IPB 4) or index.php?/topic/12-x/page__st__20 (IPB 3)
+        script_prefix = format!("{path}?");
+        let (f, rest) = q.split_once('&').unwrap_or((q, ""));
+        (format!("/{f}"), rest.to_string())
+    } else {
+        (path.to_string(), query.to_string())
+    };
+    let segments: Vec<String> = friendly.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    let route_at = segments
+        .iter()
+        .enumerate()
+        .position(|(i, s)| IPB_ROUTES.contains(&s.as_str()) && segments.get(i + 1).is_some_and(|n| leading_id(n).is_some()));
+    let params = query
+        .split(['&', ';'])
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => (k.to_ascii_lowercase(), v.to_string()),
+            None => (kv.to_ascii_lowercase(), String::new()),
+        })
+        .collect();
+    let dir = if !script_prefix.is_empty() {
+        match path.rfind('/') {
+            Some(i) => path[..=i].to_string(),
+            None => "/".into(),
+        }
+    } else if let Some(i) = route_at {
+        let d: Vec<&str> = segments[..i].iter().map(String::as_str).collect();
+        if d.is_empty() { "/".into() } else { format!("/{}/", d.join("/")) }
+    } else {
+        match path.rfind('/') {
+            Some(i) => path[..=i].to_string(),
+            None => "/".into(),
+        }
+    };
+    let dir = if dir.starts_with('/') { dir } else { format!("/{dir}") };
+    Some(IpbParts { segments, params, dir, script_prefix, route_at })
+}
+
+impl IpbParts {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.params.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+    fn num<T: std::str::FromStr>(&self, key: &str) -> Option<T> {
+        self.get(key).and_then(|v| v.parse().ok())
+    }
+    /// `(route, id, segments after the id)` of a friendly address.
+    pub fn route(&self) -> Option<(&str, i64, &[String])> {
+        let i = self.route_at?;
+        Some((self.segments[i].as_str(), leading_id(&self.segments[i + 1])?, &self.segments[i + 2..]))
+    }
+}
+
+/// Recognise an IPB topic, post, forum or member link.
+pub fn ipb_link(url: &str) -> Option<IpbLink> {
+    let parts = ipb_parts(url)?;
+    let p = &parts;
+    if let Some((route, id, rest)) = p.route() {
+        let mut page = p.num::<u32>("page").unwrap_or(1).max(1);
+        let mut start = p.num::<u32>("st").unwrap_or(0);
+        let mut post: Option<i64> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            let seg = rest[i].as_str();
+            if seg == "page" {
+                page = rest.get(i + 1)?.parse().ok()?;
+                i += 2;
+                continue;
+            }
+            if let Some(n) = seg.strip_prefix("page-") {
+                page = n.parse().ok()?;
+            } else if let Some(kv) = seg.strip_prefix("page__") {
+                // page__st__20, page__pid__123, page__view__findpost__p__123
+                let kv: Vec<&str> = kv.split("__").collect();
+                for pair in kv.chunks(2) {
+                    match pair {
+                        ["st", v] => start = v.parse().ok()?,
+                        ["pid", v] | ["p", v] => post = v.parse().ok(),
+                        ["view", _] | ["hl", _] | ["gopid", _] | ["fromsearch", _] | ["s", _] => {}
+                        _ => {}
+                    }
+                }
+            } else {
+                return None; // /topic/12-x/unread/, /profile/7-x/content/ ...
+            }
+            i += 1;
+        }
+        let comment = (p.get("do").is_some_and(|d| d.eq_ignore_ascii_case("findComment")))
+            .then(|| p.num::<i64>("comment"))
+            .flatten();
+        post = post.or(comment).or_else(|| p.num("pid")).or_else(|| p.num("p"));
+        return match route {
+            "topic" => Some(match post {
+                Some(id) => IpbLink::Post { id },
+                None => IpbLink::Topic { id, page: page.max(1), start },
+            }),
+            "forum" => Some(IpbLink::Forum { id, page: page.max(1), start }),
+            _ if rest.is_empty() && p.get("do").is_none() && p.get("tab").is_none() => Some(IpbLink::Member { id }),
+            _ => None,
+        };
+    }
+    // Query style (IPB 1, 2, and 3 without friendly URLs).
+    let st = p.num::<u32>("st").unwrap_or(0);
+    let act = p.get("act").map(str::to_ascii_lowercase);
+    let view = p.get("view").map(str::to_ascii_lowercase);
+    if let Some(id) = p.num::<i64>("showtopic").or_else(|| (act.as_deref() == Some("st")).then(|| p.num("t")).flatten()) {
+        if view.as_deref() == Some("findpost") {
+            if let Some(pid) = p.num::<i64>("p").or_else(|| p.num("pid")) {
+                return Some(IpbLink::Post { id: pid });
+            }
+        }
+        return Some(IpbLink::Topic { id, page: 1, start: st });
+    }
+    if let Some(id) = p.num::<i64>("showforum").or_else(|| (act.as_deref() == Some("sf")).then(|| p.num("f")).flatten()) {
+        return Some(IpbLink::Forum { id, page: 1, start: st });
+    }
+    if let Some(id) = p.num::<i64>("showuser").or_else(|| (act.as_deref() == Some("profile")).then(|| p.num("mid")).flatten()) {
+        return Some(IpbLink::Member { id });
+    }
+    let findpost = act.as_deref() == Some("findpost") || p.get("section").is_some_and(|s| s.eq_ignore_ascii_case("findpost"));
+    if findpost {
+        return p.num::<i64>("pid").or_else(|| p.num("p")).map(|id| IpbLink::Post { id });
+    }
+    None
+}
+
+/// Post id from an IPB `#entry123` (IPB 2/3) or `#comment-123` (IPB 4) fragment.
+pub fn ipb_entry(url: &str) -> Option<i64> {
+    let frag = url.split_once('#')?.1;
+    frag.strip_prefix("entry").or_else(|| frag.strip_prefix("comment-")).and_then(|n| n.parse().ok())
+}
+
+/// Canonical site-relative address of an IPB topic, forum or member page (page 1),
+/// keeping the address style the forum used: `/topic/12-title/` or
+/// `/index.php?showtopic=12`.
+pub fn ipb_base_path(url: &str) -> Option<String> {
+    let p = ipb_parts(url)?;
+    if let Some(i) = p.route_at {
+        let route = &p.segments[i];
+        let slug = &p.segments[i + 1];
+        if p.script_prefix.is_empty() {
+            return Some(format!("{}{route}/{slug}/", p.dir));
+        }
+        return Some(format!("{}/{route}/{slug}/", p.script_prefix));
+    }
+    let script = {
+        let u = strip_wayback(url.trim());
+        let rel = match u.split_once("://") {
+            Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+            None => u,
+        };
+        let path = rel.split(['?', '#']).next().unwrap_or("");
+        path.rsplit('/').next().unwrap_or("").to_string()
+    };
+    let (key, id) = match ipb_link(url)? {
+        IpbLink::Topic { id, .. } => ("showtopic", id),
+        IpbLink::Forum { id, .. } => ("showforum", id),
+        IpbLink::Member { id } => ("showuser", id),
+        IpbLink::Post { .. } => return None,
+    };
+    Some(format!("{}{script}?{key}={id}", p.dir))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,4 +548,40 @@ mod tests {
         assert_eq!(script_dir("http://f.example:80/phpBB/viewtopic.php?t=9"), "/phpBB/");
         assert_eq!(script_dir("https://f.example/viewtopic.php?t=9"), "/");
     }
+
+    #[test]
+    fn ipb_links() {
+        use IpbLink::*;
+        assert_eq!(ipb_link("http://www.f.example:80/topic/2200-greetings-and-all/"), Some(Topic { id: 2200, page: 1, start: 0 }));
+        assert_eq!(ipb_link("http://f.example/topic/21276-forum-rpg/page-5"), Some(Topic { id: 21276, page: 5, start: 0 }));
+        assert_eq!(ipb_link("https://f.example/topic/14302-photo-booth/?page=7"), Some(Topic { id: 14302, page: 7, start: 0 }));
+        assert_eq!(ipb_link("https://f.example/topic/14302-photo-booth/page/3/"), Some(Topic { id: 14302, page: 3, start: 0 }));
+        assert_eq!(ipb_link("http://f.example/topic/123-x/page__st__40"), Some(Topic { id: 123, page: 1, start: 40 }));
+        assert_eq!(ipb_link("http://f.example/topic/123-x/page__pid__999#entry999"), Some(Post { id: 999 }));
+        assert_eq!(ipb_link("https://f.example/topic/123-x/?do=findComment&amp;comment=79000"), Some(Post { id: 79000 }));
+        assert_eq!(ipb_link("http://f.example/topic/123-x/?p=55"), Some(Post { id: 55 }));
+        assert_eq!(ipb_link("http://f.example/topic/123-x/unread/"), None);
+        assert_eq!(ipb_link("http://f.example/forum/10-general/page-12"), Some(Forum { id: 10, page: 12, start: 0 }));
+        assert_eq!(ipb_link("https://f.example/forum/10-general/?page=0"), Some(Forum { id: 10, page: 1, start: 0 }));
+        assert_eq!(ipb_link("http://f.example/user/7123-reat/"), Some(Member { id: 7123 }));
+        assert_eq!(ipb_link("https://f.example/profile/18865-king/"), Some(Member { id: 18865 }));
+        assert_eq!(ipb_link("https://f.example/profile/18865-king/reputation/"), None);
+        assert_eq!(ipb_link("https://f.example/profile/18865-king/?do=hovercard"), None);
+        assert_eq!(ipb_link("http://f.example/index.php?/topic/12-x/&page=2"), Some(Topic { id: 12, page: 2, start: 0 }));
+        assert_eq!(ipb_link("http://f.example:80/?showtopic=139&st=40"), Some(Topic { id: 139, page: 1, start: 40 }));
+        assert_eq!(ipb_link("http://f.example/index.php?showtopic=139&view=findpost&p=1626"), Some(Post { id: 1626 }));
+        assert_eq!(ipb_link("http://f.example/index.php?showforum=24"), Some(Forum { id: 24, page: 1, start: 0 }));
+        assert_eq!(ipb_link("http://f.example/index.php?showuser=94"), Some(Member { id: 94 }));
+        assert_eq!(ipb_link("http://f.example/index.php?act=ST&f=2&t=77&st=15"), Some(Topic { id: 77, page: 1, start: 15 }));
+        assert_eq!(ipb_link("http://f.example/index.php?act=Profile&MID=5"), Some(Member { id: 5 }));
+        assert_eq!(ipb_link("https://f.example/forum/threads/a.1/"), None);
+        assert_eq!(ipb_link("https://f.example/viewtopic.php?t=1"), None);
+        assert_eq!(ipb_entry("http://f.example/topic/1-x/#entry23298"), Some(23298));
+        assert_eq!(ipb_base_path("http://www.f.example:80/topic/2200-greetings/page-3").as_deref(), Some("/topic/2200-greetings/"));
+        assert_eq!(ipb_base_path("http://f.example/forums/topic/5-x/?page=2").as_deref(), Some("/forums/topic/5-x/"));
+        assert_eq!(ipb_base_path("http://f.example/index.php?/topic/12-x/&page=2").as_deref(), Some("/index.php?/topic/12-x/"));
+        assert_eq!(ipb_base_path("http://f.example:80/?showtopic=139&st=40").as_deref(), Some("/?showtopic=139"));
+        assert_eq!(ipb_base_path("http://f.example/board/index.php?showforum=3").as_deref(), Some("/board/index.php?showforum=3"));
+    }
+
 }

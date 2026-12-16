@@ -10,7 +10,9 @@ use std::borrow::Cow;
 
 /// Replace sprite smilies with emoji. Smilies with a real image URL are left alone.
 pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
-    if !html.contains("smilie") && !html.contains("/smiles/") && !html.contains("smiley") && !html.contains("Smileys/") {
+    if !html.contains("smilie") && !html.contains("/smiles/") && !html.contains("smiley") && !html.contains("Smileys/")
+        && !html.contains("style_emoticons/") && !html.contains("bbc_emoticon")
+    {
         return Cow::Borrowed(html);
     }
     let mut out = String::with_capacity(html.len());
@@ -51,8 +53,10 @@ fn phpbb_smilie(tag: &str) -> Option<String> {
     // phpBB 3 marks them with class="smilies"; phpBB 2 uses `images/smiles/` next to
     // the board's scripts. (XenForo's own smilie images live elsewhere and stay.)
     // SMF uses class="smiley" and a `Smileys/<set>/` folder.
+    // IPB keeps them in `style_emoticons/<set>/` (class `bbc_emoticon` in IPB 3).
     let is_smilie = tag.contains("class=\"smilies\"") || src.contains("images/smilies/") || src.contains("images/smiles/")
-        || tag.contains("class=\"smiley\"") || src.contains("/Smileys/");
+        || tag.contains("class=\"smiley\"") || src.contains("/Smileys/")
+        || src.contains("style_emoticons/") || tag.contains("bbc_emoticon");
     if !is_smilie {
         return None;
     }
@@ -101,15 +105,39 @@ fn phpbb_emoji(stem: &str) -> Option<&'static str> {
         "azn" => "😊",
         "afro" => "😎",
         "thumbdown" | "thumbsdown" => "👎",
+        // IPB's default set
+        "happy" => "😊",
+        "ohmy" => "😮",
+        "blink" => "😳",
+        "dry" => "😒",
+        "mellow" => "😐",
+        "wacko" => "😵",
+        "wub" => "😍",
+        "ph34r" => "🥷",
+        "unsure" => "😕",
+        "sleep" => "😴",
+        "closedeyes" => "😌",
+        "excl" => "❗",
+        "glare" => "😠",
+        "sneaky" => "😏",
+        "blush" => "😊",
         _ => return None,
     })
 }
 
 fn attr(tag: &str, name: &str) -> Option<String> {
-    let key = format!("{name}=\"");
-    let i = tag.find(&key)? + key.len();
-    let end = tag[i..].find('"')?;
-    Some(tag[i..i + end].to_string())
+    // Raw forum HTML uses either quote style (IPB: `src='...'`).
+    for q in ['"', '\''] {
+        let key = format!("{name}={q}");
+        // A whole attribute name: `src=` but not `data-src=`.
+        let found = tag.match_indices(&key).find(|(i, _)| tag[..*i].ends_with(|c: char| c.is_whitespace()));
+        if let Some((i, _)) = found {
+            let i = i + key.len();
+            let end = tag[i..].find(q)?;
+            return Some(tag[i..i + end].to_string());
+        }
+    }
+    None
 }
 
 fn unescape(s: &str) -> String {
@@ -228,4 +256,13 @@ mod tests {
         assert_eq!(staff_notes("[CLOSED].[/CLOSED]"), r#"<span class="staff-note">Thread closed</span>"#);
         assert_eq!(staff_notes("a [move] but never closed"), "a [move] but never closed");
     }
+
+    #[test]
+    fn ipb_emoticons() {
+        let ipb3 = "<img src='http://f.example/public/style_emoticons/default/huh.png' class='bbc_emoticon' alt=':huh:' />";
+        assert!(smilies_to_emoji(ipb3).contains("🤨"));
+        let ipb2 = "<img src='style_emoticons/default/happy.gif' alt='' />";
+        assert!(smilies_to_emoji(ipb2).contains("😊"));
+    }
+
 }
