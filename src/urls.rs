@@ -409,6 +409,13 @@ pub fn ipb_link(url: &str) -> Option<IpbLink> {
             _ => None,
         };
     }
+    // IPB 2 "FURL" search-engine addresses: `Title-t681.html`, `Title-t681-s20.html`,
+    // `Board-f12.html`, `Name-m10.html`.
+    if p.params.is_empty() {
+        if let Some(link) = p.segments.last().and_then(|s| ipb_furl(s)) {
+            return Some(link);
+        }
+    }
     // Query style (IPB 1, 2, and 3 without friendly URLs).
     let st = p.num::<u32>("st").unwrap_or(0);
     let act = p.get("act").map(str::to_ascii_lowercase);
@@ -432,6 +439,36 @@ pub fn ipb_link(url: &str) -> Option<IpbLink> {
         return p.num::<i64>("pid").or_else(|| p.num("p")).map(|id| IpbLink::Post { id });
     }
     None
+}
+
+fn ipb_furl(seg: &str) -> Option<IpbLink> {
+    let stem = seg.strip_suffix(".html")?;
+    // Read `-<letter><digits>` groups from the end: `-t681-s20`, `-f12`, `-m10`.
+    let mut groups: Vec<(char, u64)> = Vec::new();
+    let mut rest = stem;
+    loop {
+        let i = rest.rfind('-')?;
+        let g = &rest[i + 1..];
+        let mut chars = g.chars();
+        let kind = chars.next()?;
+        let num: String = chars.collect();
+        if num.is_empty() || !num.chars().all(|c| c.is_ascii_digit()) || !matches!(kind, 't' | 's' | 'f' | 'm') {
+            break;
+        }
+        groups.push((kind, num.parse().ok()?));
+        rest = &rest[..i];
+        if kind != 's' {
+            break;
+        }
+    }
+    let start = groups.iter().find(|g| g.0 == 's').map_or(0, |g| g.1 as u32);
+    let (kind, id) = *groups.iter().find(|g| g.0 != 's')?;
+    let id = id as i64;
+    Some(match kind {
+        't' => IpbLink::Topic { id, page: 1, start },
+        'f' => IpbLink::Forum { id, page: 1, start },
+        _ => IpbLink::Member { id },
+    })
 }
 
 /// Post id from an IPB `#entry123` (IPB 2/3) or `#comment-123` (IPB 4) fragment.
@@ -577,6 +614,12 @@ mod tests {
         assert_eq!(ipb_link("https://f.example/forum/threads/a.1/"), None);
         assert_eq!(ipb_link("https://f.example/viewtopic.php?t=1"), None);
         assert_eq!(ipb_entry("http://f.example/topic/1-x/#entry23298"), Some(23298));
+        assert_eq!(ipb_link("http://www.f.example/PINEDAVX-m10.html"), Some(Member { id: 10 }));
+        assert_eq!(ipb_link("http://www.f.example/Charsets-that-I-edited-VX-t681.html"), Some(Topic { id: 681, page: 1, start: 0 }));
+        assert_eq!(ipb_link("http://www.f.example/Charsets-t681-s20.html"), Some(Topic { id: 681, page: 1, start: 20 }));
+        assert_eq!(ipb_link("http://www.f.example/Resource-Show-Case-f12.html"), Some(Forum { id: 12, page: 1, start: 0 }));
+        assert_eq!(ipb_link("http://www.f.example/my-t-shirt.html"), None);
+        assert_eq!(ipb_link("http://www.f.example/page-2.html"), None);
         assert_eq!(ipb_base_path("http://www.f.example:80/topic/2200-greetings/page-3").as_deref(), Some("/topic/2200-greetings/"));
         assert_eq!(ipb_base_path("http://f.example/forums/topic/5-x/?page=2").as_deref(), Some("/forums/topic/5-x/"));
         assert_eq!(ipb_base_path("http://f.example/index.php?/topic/12-x/&page=2").as_deref(), Some("/index.php?/topic/12-x/"));
