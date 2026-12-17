@@ -478,6 +478,15 @@ pub fn fetch(store: &mut Store, opts: &FetchOptions, mut progress: impl FnMut(&F
         }
     }
 
+    // Date cut-offs per listed prefix, for finding other copies of a page that fails.
+    let cutoffs: Arc<Vec<(String, Option<String>)>> = Arc::new(
+        store
+            .conn()
+            .prepare("SELECT prefix, until_ts FROM wayback_resume")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
+            .collect::<rusqlite::Result<_>>()?,
+    );
+
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
     // `None` = not downloaded because we already have that post.
     let (tx, rx) = mpsc::channel::<(Job, Option<Result<(u16, String)>>)>();
@@ -485,13 +494,14 @@ pub fn fetch(store: &mut Store, opts: &FetchOptions, mut progress: impl FnMut(&F
     for _ in 0..opts.workers.max(1) {
         let queue = Arc::clone(&queue);
         let known_posts = Arc::clone(&known_posts);
+        let cutoffs = Arc::clone(&cutoffs);
         let tx = tx.clone();
         let delay = opts.delay;
         handles.push(thread::spawn(move || -> Result<()> {
             let http = client(120)?;
             loop {
                 let next = queue.lock().unwrap().next();
-                let Some(job) = next else { break };
+                let Some(mut job) = next else { break };
                 let post_id = job.key.strip_prefix("/posts/").and_then(|p| p.parse::<i64>().ok());
                 if post_id.is_some_and(|p| known_posts.lock().unwrap().contains(&p)) {
                     if tx.send((job, None)).is_err() {
@@ -500,7 +510,17 @@ pub fn fetch(store: &mut Store, opts: &FetchOptions, mut progress: impl FnMut(&F
                     continue;
                 }
                 let url = format!("https://web.archive.org/web/{}id_/{}", job.timestamp, job.url);
-                let res = get_with_retry(&http, &url, 6);
+                let mut res = get_with_retry(&http, &url, 6);
+                if !matches!(res, Ok((200, _))) {
+                    // The Wayback Machine sometimes lists a copy it can no longer load (its own
+                    // 404 page) or that errors. Try other copies of the same page.
+                    let until = cutoff_for(&cutoffs, &job.url);
+                    if let Some((ts, orig, found)) = older_copy(&http, &job, until.as_deref()) {
+                        job.timestamp = ts;
+                        job.url = orig;
+                        res = Ok(found);
+                    }
+                }
                 if tx.send((job, Some(res))).is_err() {
                     break;
                 }
@@ -552,8 +572,8 @@ pub fn fetch(store: &mut Store, opts: &FetchOptions, mut progress: impl FnMut(&F
             }
         };
         store.conn().execute(
-            "UPDATE wayback_queue SET status = ?1, attempts = attempts + 1 WHERE key = ?2",
-            params![status, job.key],
+            "UPDATE wayback_queue SET status = ?1, attempts = attempts + 1, url = ?3, timestamp = ?4 WHERE key = ?2",
+            params![status, job.key, job.url, job.timestamp],
         )?;
         progress(&report, total);
     }
@@ -623,6 +643,94 @@ pub fn reparse(store: &mut Store, raw_dir: &std::path::Path, mut progress: impl 
 
 fn raw_name(job: &Job) -> String {
     format!("{}_{}.html.gz", job.key.trim_start_matches('/').replace('/', "_"), job.timestamp)
+}
+
+/// Scheme-less, `www.`-less, port-less form of a URL, for comparing with listing prefixes.
+fn bare_url(url: &str) -> String {
+    let u = url.split_once("://").map_or(url, |x| x.1);
+    let u = u.strip_prefix("www.").unwrap_or(u);
+    match u.split_once('/') {
+        Some((host, rest)) => format!("{}/{rest}", host.split(':').next().unwrap_or(host)),
+        None => u.split(':').next().unwrap_or(u).to_string(),
+    }
+}
+
+/// The `--until` cut-off of the listing prefix a URL came from (longest match).
+fn cutoff_for(cutoffs: &[(String, Option<String>)], url: &str) -> Option<String> {
+    let bare = bare_url(url);
+    cutoffs
+        .iter()
+        .filter(|(p, _)| bare.starts_with(&bare_url(p)))
+        .max_by_key(|(p, _)| p.len())
+        .and_then(|(_, u)| u.clone())
+}
+
+/// CDX lookups for other copies of `job`'s page: the exact address, plus, for "friendly"
+/// paths (`/topic/12-title/`, `/threads/x.1/`), every address under that path, since
+/// `?page=2`, `?tab=comments` or `page-2` variants can be the same page. Script addresses
+/// (`viewtopic.php`, `index.php`, `/?showtopic=`) only get the exact lookup.
+fn alternative_lookups(job: &Job) -> Vec<(String, &'static str)> {
+    let bare = bare_url(&job.url);
+    let mut out = vec![(bare.clone(), "exact")];
+    let (path_part, _) = bare.split_once('?').unwrap_or((&bare, ""));
+    let path = path_part.split_once('/').map_or("", |x| x.1);
+    let friendly = !path.is_empty() && !path.contains(".php");
+    if friendly {
+        // Up to the content segment (`topic/12-title/`), so page variants are included.
+        let segs: Vec<&str> = path_part.split('/').collect();
+        let cut = segs
+            .iter()
+            .position(|s| matches!(*s, "topic" | "forum" | "threads" | "forums"))
+            .map_or(segs.len(), |i| (i + 2).min(segs.len()));
+        let base = segs[..cut].join("/");
+        let base = if base.ends_with('/') { base } else { format!("{base}/") };
+        if base != bare {
+            out.push((base, "prefix"));
+        }
+    }
+    out
+}
+
+/// Pick other captures of the same page (same queue key), newest first, and download the
+/// first one that loads. Returns (timestamp, original URL, (status, body)).
+fn older_copy(http: &reqwest::blocking::Client, job: &Job, until: Option<&str>) -> Option<(String, String, (u16, String))> {
+    let mut candidates: Vec<(String, String)> = Vec::new();
+    for (url, match_type) in alternative_lookups(job) {
+        let Ok(mut q) = reqwest::Url::parse(CDX) else { return None };
+        q.query_pairs_mut()
+            .append_pair("url", &url)
+            .append_pair("matchType", match_type)
+            .append_pair("filter", "statuscode:200")
+            .append_pair("filter", "mimetype:text/html")
+            .append_pair("fl", "timestamp,original")
+            .append_pair("limit", "2000");
+        if let Some(u) = until {
+            q.query_pairs_mut().append_pair("to", u);
+        }
+        let Ok((200, body)) = get_with_retry(http, q.as_str(), 6) else { continue };
+        for line in body.lines() {
+            let Some((ts, orig)) = line.trim().split_once(' ') else { continue };
+            if ts == job.timestamp || !within_until(ts, until) || capture_key(orig).as_deref() != Some(job.key.as_str()) {
+                continue;
+            }
+            if !candidates.iter().any(|(t, o)| t == ts && o == orig) {
+                candidates.push((ts.to_string(), orig.to_string()));
+            }
+        }
+    }
+    // Newest first, but skip other copies from the same crawl day as the failed one:
+    // they usually sit in the same damaged storage block.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let day = &job.timestamp[..job.timestamp.len().min(8)];
+    let (other_days, same_day): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(t, _)| !t.starts_with(day));
+    for (ts, orig) in other_days.into_iter().take(4).chain(same_day.into_iter().take(1)) {
+        let url = format!("https://web.archive.org/web/{ts}id_/{orig}");
+        if let Ok((200, body)) = get_with_retry(http, &url, 3) {
+            return Some((ts, orig, (200, body)));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    None
 }
 
 fn save_raw(dir: &std::path::Path, job: &Job, html: &str) -> Result<()> {
@@ -719,6 +827,26 @@ mod tests {
         assert_eq!(capture_key("https://f.com/viewtopic.php?t=9&postorder=desc"), None);
         assert_eq!(capture_key("https://f.com/viewtopic.php"), None);
         assert_eq!(capture_key("https://f.com/memberlist.php?mode=viewprofile&u=3"), None);
+    }
+
+    #[test]
+    fn fallback_lookups() {
+        let job = |url: &str, key: &str| Job { key: key.into(), url: url.into(), timestamp: "20220514042452".into() };
+        let j = job("https://www.f.com/topic/10654-learning-skills/?tab=comments", "/threads/10654");
+        assert_eq!(
+            alternative_lookups(&j),
+            vec![("f.com/topic/10654-learning-skills/?tab=comments".to_string(), "exact"), ("f.com/topic/10654-learning-skills/".to_string(), "prefix")]
+        );
+        let j = job("http://www.f.com:80/topic/5-x/page-3", "/threads/5/page-3");
+        assert_eq!(alternative_lookups(&j)[1], ("f.com/topic/5-x/".to_string(), "prefix"));
+        let j = job("https://f.com/forum/viewtopic.php?t=5", "/threads/5");
+        assert_eq!(alternative_lookups(&j), vec![("f.com/forum/viewtopic.php?t=5".to_string(), "exact")]);
+        let j = job("http://f.com:80/?showtopic=139&st=40", "/threads/139/start-40");
+        assert_eq!(alternative_lookups(&j).len(), 1);
+        let cut = vec![("rpgmakercentral.com/topic/".to_string(), Some("20231231".to_string())), ("rpgmakervxace.net/topic/".to_string(), Some("20171231".to_string()))];
+        assert_eq!(cutoff_for(&cut, "http://www.rpgmakervxace.net:80/topic/1-x/").as_deref(), Some("20171231"));
+        assert_eq!(cutoff_for(&cut, "https://www.rpgmakercentral.com/topic/1-x/").as_deref(), Some("20231231"));
+        assert_eq!(cutoff_for(&cut, "https://other.example/topic/1-x/"), None);
     }
 
     #[test]
