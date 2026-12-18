@@ -508,6 +508,137 @@ pub fn ipb_base_path(url: &str) -> Option<String> {
     Some(format!("{}{script}?{key}={id}", p.dir))
 }
 
+// ---------------------------------------------------------------- Vanilla Forums
+
+/// A link on a Vanilla Forums site. Vanilla boards ("categories") have names, not
+/// numbers, in their addresses, so they get a stable number from the name
+/// ([`vanilla_category_id`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VanillaLink {
+    /// `/discussion/12/title[/p3]`
+    Discussion { id: i64, page: u32 },
+    /// `/discussion/comment/99#Comment_99`: opens the page holding one reply.
+    Comment { id: i64 },
+    /// `/categories/name[/p2]`
+    Category { id: i64, page: u32 },
+}
+
+/// The opening post of a Vanilla discussion has the discussion's number, and replies
+/// are numbered separately, so opening posts are stored as this plus the discussion id.
+pub const VANILLA_FIRST_POST: i64 = 1_000_000_000_000;
+
+/// Vanilla wraps outside links in a warning page: `/home/leaving?target=<encoded URL>`.
+/// Returns the real destination.
+pub fn vanilla_leaving_target(url: &str) -> Option<String> {
+    let (path, query) = url.split_once('?')?;
+    if !path.ends_with("/home/leaving") {
+        return None;
+    }
+    let raw = query.split('&').find_map(|p| p.strip_prefix("target="))?;
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?, 16) {
+                    Ok(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            b'+' => out.push(b' '),
+            b => out.push(b),
+        }
+        i += 1;
+    }
+    let target = String::from_utf8(out).ok()?;
+    (target.starts_with("http://") || target.starts_with("https://")).then_some(target)
+}
+
+/// Stable number for a Vanilla category name (FNV-1a, kept within 53 bits for JavaScript).
+pub fn vanilla_category_id(slug: &str) -> i64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in slug.trim_matches('/').to_ascii_lowercase().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    ((h & ((1u64 << 53) - 1)) as i64).max(1)
+}
+
+fn vanilla_segments(url: &str) -> Vec<String> {
+    let u = strip_wayback(url.trim());
+    let rel = match u.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+        None => u,
+    };
+    let path = rel.split(['?', '#']).next().unwrap_or("");
+    path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+fn vanilla_page(seg: &str) -> Option<u32> {
+    let n = seg.strip_prefix('p')?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
+}
+
+/// Recognise a Vanilla discussion, reply or category address.
+pub fn vanilla_link(url: &str) -> Option<VanillaLink> {
+    let seg = vanilla_segments(url);
+    let num = |s: &str| -> Option<i64> { s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse().ok()).flatten() };
+    let i = seg.iter().position(|s| s == "discussion" || s == "categories")?;
+    let rest = &seg[i + 1..];
+    if seg[i] == "discussion" {
+        if rest.first().map(String::as_str) == Some("comment") {
+            return (rest.len() == 2).then(|| num(&rest[1])).flatten().map(|id| VanillaLink::Comment { id });
+        }
+        let id = num(rest.first()?)?;
+        let page = match &rest[1..] {
+            [] => 1,
+            [one] => vanilla_page(one).unwrap_or(1),
+            [_, last] => vanilla_page(last)?,
+            _ => return None,
+        };
+        return Some(VanillaLink::Discussion { id, page: page.max(1) });
+    }
+    let slug = rest.first()?;
+    // XenForo also has `/categories/name.12/`: a dot before a trailing number is never Vanilla.
+    if slug.rsplit_once('.').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let page = match &rest[1..] {
+        [] => 1,
+        [last] => vanilla_page(last)?,
+        _ => return None,
+    };
+    Some(VanillaLink::Category { id: vanilla_category_id(slug), page: page.max(1) })
+}
+
+/// Page-1 address of a Vanilla discussion or category, keeping the community folder:
+/// `/dead-by-daylight/discussion/470001/remove-luck-offerings`.
+pub fn vanilla_base_path(url: &str) -> Option<String> {
+    let seg = vanilla_segments(url);
+    let i = seg.iter().position(|s| s == "discussion" || s == "categories")?;
+    let mut keep: Vec<&str> = seg[..i + 1].iter().map(String::as_str).collect();
+    let rest = &seg[i + 1..];
+    match vanilla_link(url)? {
+        VanillaLink::Discussion { .. } => {
+            keep.push(&rest[0]);
+            if let Some(slug) = rest.get(1).filter(|s| vanilla_page(s).is_none()) {
+                keep.push(slug);
+            }
+        }
+        VanillaLink::Category { .. } => keep.push(&rest[0]),
+        VanillaLink::Comment { .. } => return None,
+    }
+    Some(format!("/{}", keep.join("/")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +675,37 @@ mod tests {
         assert_eq!(page_number("/threads/a.1/page-7"), 7);
         assert_eq!(page_number("/threads/a.1/"), 1);
         assert_eq!(base_path("/threads/a.1/page-7", "threads").as_deref(), Some("/threads/a.1/"));
+    }
+
+    #[test]
+    fn vanilla_links() {
+        use VanillaLink::*;
+        let d = "https://forums.bhvr.com/dead-by-daylight/discussion/470001/remove-luck-offerings";
+        assert_eq!(vanilla_link(d), Some(Discussion { id: 470001, page: 1 }));
+        assert_eq!(vanilla_link(&format!("{d}/p3")), Some(Discussion { id: 470001, page: 3 }));
+        assert_eq!(vanilla_link("https://forum.bikeradar.com/discussion/12422249/"), Some(Discussion { id: 12422249, page: 1 }));
+        assert_eq!(vanilla_link("https://forum.bikeradar.com/discussion/12422249/p2"), Some(Discussion { id: 12422249, page: 2 }));
+        assert_eq!(vanilla_link("/dead-by-daylight/discussion/comment/4099619/#Comment_4099619"), Some(Comment { id: 4099619 }));
+        assert_eq!(vanilla_link("https://f.example/discussion/embed/12"), None);
+        assert_eq!(vanilla_link("https://f.example/discussion/12/a/b/c"), None);
+        let c = vanilla_category_id("suggestions");
+        assert_eq!(vanilla_link("https://forums.bhvr.com/dead-by-daylight/categories/suggestions"), Some(Category { id: c, page: 1 }));
+        assert_eq!(vanilla_link("https://forums.bhvr.com/dead-by-daylight/categories/suggestions/p4"), Some(Category { id: c, page: 4 }));
+        assert_eq!(vanilla_link("https://forums.bhvr.com/dead-by-daylight/categories"), None);
+        assert_eq!(vanilla_link("https://f.example/profile/bob"), None);
+        assert_eq!(vanilla_link("https://forums.rpgmakerweb.com/index.php?categories/plugins.5/"), None);
+        assert_eq!(vanilla_link("https://f.example/categories/game-dev.5/"), None);
+        assert_eq!(vanilla_category_id("Suggestions"), c);
+        assert_eq!(
+            vanilla_leaving_target("https://forums.bhvr.com/dead-by-daylight/home/leaving?allowTrusted=1&target=https%3A%2F%2Fus.v-cdn.net%2F6030815%2Fuploads%2Fimage.png").as_deref(),
+            Some("https://us.v-cdn.net/6030815/uploads/image.png")
+        );
+        assert_eq!(vanilla_leaving_target("https://f.example/home/leaving?target=javascript%3Aalert(1)"), None);
+        assert_eq!(vanilla_leaving_target("https://f.example/discussion/1?target=x"), None);
+        assert!(c > 0 && c < (1 << 53));
+        assert_eq!(vanilla_base_path(&format!("{d}/p3")).as_deref(), Some("/dead-by-daylight/discussion/470001/remove-luck-offerings"));
+        assert_eq!(vanilla_base_path("https://forum.bikeradar.com/discussion/12422249/p2").as_deref(), Some("/discussion/12422249"));
+        assert_eq!(vanilla_base_path("https://f.example/x/categories/news/p2").as_deref(), Some("/x/categories/news"));
     }
 
     #[test]

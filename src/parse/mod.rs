@@ -3,6 +3,7 @@
 pub mod ipb;
 pub mod phpbb;
 pub mod smf;
+pub mod vanilla;
 pub mod xenforo;
 
 use anyhow::Result;
@@ -22,6 +23,8 @@ pub enum Software {
     Smf,
     /// Invision Power Board 1.x-4.x (Invision Community).
     Ipb,
+    /// Vanilla Forums 2 (also the hosted Vanilla theme).
+    Vanilla,
 }
 
 /// Parse a page with the given (or detected) parser.
@@ -31,6 +34,7 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
         Software::Phpbb => phpbb::parse(html, url),
         Software::Smf => smf::parse(html, url),
         Software::Ipb => ipb::parse(html, url),
+        Software::Vanilla => vanilla::parse(html, url),
         Software::Auto => {
             let doc = Html::parse_document(html);
             // Structural XenForo markers first, then phpBB, then the looser XenForo check
@@ -39,6 +43,8 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
                 xenforo::parse(html, url)
             } else if ipb::detect(&doc) {
                 ipb::parse(html, url)
+            } else if vanilla::detect(&doc) {
+                vanilla::parse(html, url)
             } else if phpbb::detect(&doc) {
                 phpbb::parse(html, url)
             } else if smf::detect(&doc) {
