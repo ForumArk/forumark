@@ -1050,12 +1050,49 @@ fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<usi
             anyhow::Ok(pages.len())
         })?;
     }
+    // The search page loads the UI from the first part only.
+    let ui = out.join("pagefind").join("pagefind-ui.js");
+    if ui.exists() {
+        let js = fs::read_to_string(&ui)?;
+        match parallel_merge_ui(&js) {
+            Some(fixed) => fs::write(&ui, fixed)?,
+            None => eprintln!("warning: pagefind-ui.js not patched (Pagefind changed?): search parts load one by one"),
+        }
+    }
     Ok(total)
+}
+
+/// Pagefind's search box joins the extra index parts one after another, each waiting for
+/// the one before; RPG Maker has 15 parts. Joined all at once, a first search is ~40%
+/// faster (RPG Maker, 4G: 7.6 s -> 5.4 s). Returns None if the code isn't found.
+fn parallel_merge_ui(js: &str) -> Option<String> {
+    const OLD: &str = r#"for(let L of f){if(!L.bundlePath)throw new Error("mergeIndex requires a bundlePath parameter");let w=L.bundlePath;delete L.bundlePath,await Q.mergeIndex(w,L)}"#;
+    const NEW: &str = r#"await Promise.all(f.map(L=>{if(!L.bundlePath)throw new Error("mergeIndex requires a bundlePath parameter");let w=L.bundlePath;delete L.bundlePath;return Q.mergeIndex(w,L)}));"#;
+    (js.matches(OLD).count() == 1).then(|| js.replacen(OLD, NEW, 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_parts_are_joined_at_once() {
+        let dir = std::env::temp_dir().join(format!("fa-ui-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut files = Vec::new();
+        for t in 1..=2 {
+            let d = dir.join(format!("threads/{t}"));
+            fs::create_dir_all(&d).unwrap();
+            let f = d.join("index.html");
+            fs::write(&f, format!("<html lang=en><body><article data-pagefind-body><h1>Thread {t}</h1><p>battle system</p></article></body></html>")).unwrap();
+            files.push(f);
+        }
+        assert_eq!(build_search_index(&dir, &files, 1).unwrap(), 2);
+        let js = fs::read_to_string(dir.join("pagefind/pagefind-ui.js")).unwrap();
+        assert!(js.contains("await Promise.all(f.map(L=>"), "the Pagefind UI patch no longer applies");
+        assert!(dir.join("pagefind-1").is_dir());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn descriptions_skip_code_banners() {
