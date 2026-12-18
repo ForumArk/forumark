@@ -132,6 +132,9 @@ pub fn capture_key(url: &str) -> Option<String> {
     if let Some(key) = ipb_capture_key(raw) {
         return key;
     }
+    if let Some(key) = vanilla_capture_key(raw) {
+        return key;
+    }
     // Real query strings (not the XenForo 1 `index.php?route` form) mean filtered
     // or sorted listings, reply forms, etc. Skip them.
     let after_host = raw.split("://").nth(1).unwrap_or(raw);
@@ -162,6 +165,26 @@ pub fn capture_key(url: &str) -> Option<String> {
         return Some(if page > 1 { format!("/{route}/{id}/page-{page}") } else { format!("/{route}/{id}") });
     }
     None
+}
+
+/// Vanilla keys: `/threads/<d>[/page-N]`, `/forums/<category number>[/page-N]`, `/posts/<comment>`.
+/// `None` if not a Vanilla address; `Some(None)` for variants we skip (query strings).
+fn vanilla_capture_key(raw: &str) -> Option<Option<String>> {
+    use crate::urls::{VanillaLink, vanilla_link};
+    let link = vanilla_link(raw)?;
+    let after_host = raw.split("://").nth(1).unwrap_or(raw);
+    if let Some((_, query)) = after_host.split('#').next().unwrap_or("").split_once('?') {
+        if !query.split('&').all(|p| p.is_empty() || p.starts_with("utm_")) {
+            return Some(None);
+        }
+    }
+    Some(Some(match link {
+        VanillaLink::Discussion { id, page } if page > 1 => format!("/threads/{id}/page-{page}"),
+        VanillaLink::Discussion { id, .. } => format!("/threads/{id}"),
+        VanillaLink::Comment { id } => format!("/posts/{id}"),
+        VanillaLink::Category { id, page } if page > 1 => format!("/forums/{id}/page-{page}"),
+        VanillaLink::Category { id, .. } => format!("/forums/{id}"),
+    }))
 }
 
 /// phpBB keys: `/threads/<t>[/start-N]`, `/forums/<f>[/start-N]`, `/posts/<p>`.
@@ -333,12 +356,14 @@ pub fn default_prefixes(host: &str, software: Software) -> Vec<String> {
         format!("{host}/?showtopic="),
         format!("{host}/?showforum="),
     ];
+    let vanilla = [format!("{host}/discussion/"), format!("{host}/categories/")];
     match software {
+        Software::Vanilla => vanilla.to_vec(),
         Software::Xenforo => xenforo.to_vec(),
         Software::Phpbb => phpbb.to_vec(),
         Software::Smf => smf.to_vec(),
         Software::Ipb => ipb.to_vec(),
-        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).collect(),
+        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).chain(vanilla).collect(),
     }
 }
 

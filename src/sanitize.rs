@@ -13,7 +13,10 @@ use std::sync::Arc;
 use crate::embeds::embeds_to_links;
 use crate::tidy::{smilies_to_emoji, staff_notes};
 
-use crate::urls::{IpbLink, PhpbbLink, SmfLink, id_after, ipb_entry, ipb_link, normalize_path, page_number, phpbb_link, smf_link, strip_wayback};
+use crate::urls::{
+    IpbLink, PhpbbLink, SmfLink, VanillaLink, id_after, ipb_entry, ipb_link, normalize_path, page_number,
+    phpbb_link, smf_link, strip_wayback, vanilla_leaving_target, vanilla_link,
+};
 
 /// Archive href for a route/id/page, e.g. `/rm/threads/4242/page-2/`.
 pub fn local_href(base: &str, route: &str, id: i64, page: u32) -> String {
@@ -193,6 +196,24 @@ impl LinkContext {
         }
     }
 
+    /// Archive-local href for a Vanilla link.
+    fn local_vanilla(&self, link: VanillaLink) -> Option<String> {
+        match link {
+            VanillaLink::Discussion { id, page } => {
+                if let Some(k) = self.known.as_deref() {
+                    match k.threads.get(&id) {
+                        Some(&pages) if page <= pages => {}
+                        Some(_) => return Some(local_href(&self.base, "threads", id, 1)),
+                        None => return None,
+                    }
+                }
+                Some(local_href(&self.base, "threads", id, page))
+            }
+            VanillaLink::Comment { id } => self.post_href(id),
+            VanillaLink::Category { id, .. } => self.local_phpbb(PhpbbLink::Forum { id, start: 0 }),
+        }
+    }
+
     /// Original-forum URL of page `page` of a thread whose page-1 URL is `thread_url`.
     pub fn original_page(&self, thread_url: &str, page: u32) -> String {
         if page <= 1 {
@@ -207,6 +228,10 @@ impl LinkContext {
         if thread_url.contains("showtopic=") {
             let per_page = self.known.as_deref().map_or(0, |k| k.per_page);
             return if per_page > 0 { format!("{thread_url}&st={}", (page - 1) * per_page) } else { thread_url.to_string() };
+        }
+        // Vanilla: /discussion/12/title → /discussion/12/title/p2
+        if thread_url.contains("/discussion/") {
+            return format!("{}/p{page}", thread_url.trim_end_matches('/'));
         }
         if thread_url.contains("viewtopic.php") {
             let per_page = self.known.as_deref().map_or(0, |k| k.per_page);
@@ -227,7 +252,11 @@ impl LinkContext {
     }
 
     pub fn rewrite(&self, value: &str, is_image: bool) -> String {
-        let v = strip_wayback(value.trim());
+        let unwrapped = vanilla_leaving_target(strip_wayback(value.trim()));
+        let v = match &unwrapped {
+            Some(target) => target.as_str(),
+            None => strip_wayback(value.trim()),
+        };
         let absolute = if v.starts_with("//") {
             format!("https:{v}")
         } else if v.starts_with("index.php?") && smf_link(v).is_some() {
@@ -265,6 +294,12 @@ impl LinkContext {
                 }
                 if let Some(link) = ipb_link(&absolute) {
                     if let Some(local) = self.local_ipb(link, ipb_entry(value)) {
+                        return local;
+                    }
+                    return self.wayback(&absolute, false);
+                }
+                if let Some(link) = vanilla_link(&absolute) {
+                    if let Some(local) = self.local_vanilla(link) {
                         return local;
                     }
                     return self.wayback(&absolute, false);
