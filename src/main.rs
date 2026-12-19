@@ -60,6 +60,10 @@ enum Cmd {
         /// Link to your about page (shown in the footer).
         #[arg(long)]
         about_url: Option<String>,
+        /// "About this forum" text: a file with an HTML fragment (headings, paragraphs,
+        /// lists, links). Builds an `about/` page with it plus the archive's numbers.
+        #[arg(long)]
+        about_page: Option<PathBuf>,
         #[arg(long, default_value = "This is an unofficial, read-only archive preserved for the community.")]
         notice: String,
         #[arg(long, default_value_t = 50)]
@@ -191,7 +195,7 @@ fn main() -> Result<()> {
             }
             println!("imported {threads} thread page(s), {forums} forum page(s); skipped {skipped}");
         }
-        Cmd::Build { out, origin, title, base, contact, removal_url, privacy_url, about_url, notice, threads_per_page, no_search, search_chunk, public_url, collection, see_also, also_host, removals, site_name, og_image } => {
+        Cmd::Build { out, origin, title, base, contact, removal_url, privacy_url, about_url, about_page, notice, threads_per_page, no_search, search_chunk, public_url, collection, see_also, also_host, removals, site_name, og_image } => {
             let collections = collection.iter().map(|c| forumark::site::Collection::parse(c)).collect::<Result<Vec<_>>>()?;
             let store = Store::open(&cli.db)?;
             let opts = forumark::site::BuildOptions {
@@ -203,6 +207,9 @@ fn main() -> Result<()> {
                 removal_url,
                 privacy_url,
                 about_url,
+                about_page: about_page
+                    .map(|p| std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display())))
+                    .transpose()?,
                 notice,
                 threads_per_page,
                 skip_search: no_search,
