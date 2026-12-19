@@ -639,6 +639,227 @@ pub fn vanilla_base_path(url: &str) -> Option<String> {
     Some(format!("/{}", keep.join("/")))
 }
 
+/// A link to a vBulletin 3/4 page. vBulletin has many address styles:
+/// `showthread.php?t=12&page=2` (vB 3), `showthread.php?12-title/page2` and
+/// `showthread.php/12-title/page2` (vB 4 "basic"/"advanced" friendly URLs),
+/// `/threads/12-title/page2` (vB 4 "advanced" rewrite), and the vBSEO add-on's
+/// `/10-board/12-title-2.html` or `/10/board/12/title/page-2/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VbLink {
+    Thread { id: i64, page: u32 },
+    Post { id: i64 },
+    Forum { id: i64, page: u32 },
+    Member { id: i64 },
+}
+
+/// `12-some-title` or `12` → 12 (vBulletin's "ID-slug" segments).
+fn vb_id_slug(seg: &str) -> Option<i64> {
+    let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let rest = &seg[digits.len()..];
+    if digits.is_empty() || !(rest.is_empty() || rest.starts_with('-')) {
+        return None;
+    }
+    // XenForo writes `slug.123`: a dot followed by digits means it isn't vBulletin.
+    if seg.rsplit_once('.').is_some_and(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// `page2` / `page-2` → 2.
+fn vb_page_seg(seg: &str) -> Option<u32> {
+    let n = seg.strip_prefix("page")?;
+    let n = n.strip_prefix('-').unwrap_or(n);
+    n.parse().ok().filter(|&n| n >= 1)
+}
+
+/// Recognise a vBulletin thread, post, forum or member link.
+pub fn vb_link(url: &str) -> Option<VbLink> {
+    let url = strip_wayback(url.trim()).replace("&amp;", "&");
+    let url = url.split('#').next().unwrap_or("");
+    let rel = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+        None => url,
+    };
+    let (path, query) = rel.split_once('?').unwrap_or((rel, ""));
+    let params: Vec<(String, String)> = query
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => (k.to_ascii_lowercase(), v.to_string()),
+            None => (kv.to_string(), String::new()),
+        })
+        .collect();
+    let get = |k: &str| params.iter().find(|(key, _)| key == k).and_then(|(_, v)| v.parse::<i64>().ok());
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+
+    // Script addresses: .../showthread.php?..., .../showthread.php/12-title/page2
+    if let Some(si) = segs.iter().position(|s| s.ends_with(".php")) {
+        let script = segs[si].to_ascii_lowercase();
+        let after: Vec<&str> = segs[si + 1..].to_vec();
+        // vB 4 "basic": the first query item is `12-title[/page2]` without `=`.
+        let (friendly_id, friendly_page) = {
+            let first = params.first().filter(|(_, v)| v.is_empty()).map(|(k, _)| k.as_str());
+            let parts: Vec<&str> = match first {
+                Some(f) => f.split('/').collect(),
+                None => after.clone(),
+            };
+            let id = parts.first().and_then(|s| vb_id_slug(s));
+            let page = parts.get(1).and_then(|s| vb_page_seg(s));
+            (id, page)
+        };
+        let page = get("page").or_else(|| get("pagenumber")).map(|p| p.max(1) as u32).or(friendly_page).unwrap_or(1);
+        return match script.as_str() {
+            "showthread.php" => {
+                if params.iter().any(|(k, _)| k == "goto" || k == "mode") {
+                    return None;
+                }
+                if let Some(p) = get("p").or_else(|| get("postid")) {
+                    return Some(VbLink::Post { id: p });
+                }
+                get("t").or_else(|| get("threadid")).or(friendly_id).map(|id| VbLink::Thread { id, page })
+            }
+            "showpost.php" => get("p").or_else(|| get("postid")).map(|id| VbLink::Post { id }),
+            "forumdisplay.php" => get("f").or_else(|| get("forumid")).or(friendly_id).map(|id| VbLink::Forum { id, page }),
+            "member.php" => get("u").or_else(|| get("userid")).or(friendly_id).map(|id| VbLink::Member { id }),
+            _ => None,
+        };
+    }
+    if !query.is_empty() && !params.iter().all(|(k, _)| k.starts_with("utm_") || k == "s") {
+        return None;
+    }
+    // vB 4 advanced rewrite: /threads/12-title[/page2], /forums/3-name[/page2], /members/7-name
+    if let Some(ri) = segs.iter().position(|s| matches!(*s, "threads" | "forums" | "members")) {
+        if let Some(id) = segs.get(ri + 1).and_then(|s| vb_id_slug(s)) {
+            let rest = &segs[ri + 2..];
+            let page = match rest {
+                [] => 1,
+                [p] => vb_page_seg(p)?,
+                _ => return None,
+            };
+            return Some(match segs[ri] {
+                "threads" => VbLink::Thread { id, page },
+                "forums" => VbLink::Forum { id, page },
+                _ => VbLink::Member { id },
+            });
+        }
+        return None;
+    }
+    // vBSEO, style 1: /10-board/12-title[-2].html, posts /10-board/12-title-post345.html,
+    // board pages /10-board/ and /10-board/index2.html
+    if let [board, rest @ ..] = segs.as_slice() {
+        if vb_id_slug(board).is_some() && board.contains('-') {
+            let board_id = vb_id_slug(board)?;
+            return match rest {
+                [] => Some(VbLink::Forum { id: board_id, page: 1 }),
+                [file] if file.starts_with("index") && file.ends_with(".html") => {
+                    let n = &file[5..file.len() - 5];
+                    Some(VbLink::Forum { id: board_id, page: if n.is_empty() { 1 } else { n.parse().ok()? } })
+                }
+                [file] if file.ends_with(".html") => {
+                    let stem = &file[..file.len() - 5];
+                    let id = vb_id_slug(stem)?;
+                    if let Some((_, p)) = stem.rsplit_once("-post") {
+                        if let Ok(pid) = p.parse::<i64>() {
+                            return Some(VbLink::Post { id: pid });
+                        }
+                    }
+                    // A trailing "-N" is the page number (titles ending in a number then
+                    // read as a page; the parser takes the real page from the page itself).
+                    let page = stem
+                        .rsplit_once('-')
+                        .and_then(|(head, n)| (head.contains('-') || head.chars().all(|c| c.is_ascii_digit())).then_some(n))
+                        .filter(|_| stem.matches('-').count() >= 2)
+                        .and_then(|n| n.parse::<u32>().ok())
+                        .filter(|&n| n >= 2 && n < 10_000)
+                        .unwrap_or(1);
+                    Some(VbLink::Thread { id, page })
+                }
+                _ => None,
+            };
+        }
+    }
+    // vBSEO, style 3: /board-slug/12-title[-2].html (the board has no number in the address)
+    if let [board, file] = segs.as_slice() {
+        if file.ends_with(".html") && vb_id_slug(board).is_none() && !board.contains('.') {
+            let stem = &file[..file.len() - 5];
+            if let Some(id) = vb_id_slug(stem).filter(|_| stem.contains('-')) {
+                if let Some((_, p)) = stem.rsplit_once("-post") {
+                    if let Ok(pid) = p.parse::<i64>() {
+                        return Some(VbLink::Post { id: pid });
+                    }
+                }
+                let page = stem
+                    .rsplit_once('-')
+                    .filter(|_| stem.matches('-').count() >= 2)
+                    .and_then(|(_, n)| n.parse::<u32>().ok())
+                    .filter(|&n| (2..10_000).contains(&n))
+                    .unwrap_or(1);
+                return Some(VbLink::Thread { id, page });
+            }
+        }
+    }
+    // vBSEO, style 2: /10/board/12/title/[page-2/], board /10/board/[page-2/]
+    let num = |s: &str| s.chars().all(|c| c.is_ascii_digit()) && !s.is_empty();
+    match segs.as_slice() {
+        [f, b, t, _title] if num(f) && !num(b) && num(t) => Some(VbLink::Thread { id: t.parse().ok()?, page: 1 }),
+        [f, b, t, _title, p] if num(f) && !num(b) && num(t) => {
+            Some(VbLink::Thread { id: t.parse().ok()?, page: vb_page_seg(p)? })
+        }
+        [f, b] if num(f) && !num(b) && path.ends_with('/') => Some(VbLink::Forum { id: f.parse().ok()?, page: 1 }),
+        [f, b, p] if num(f) && !num(b) => Some(VbLink::Forum { id: f.parse().ok()?, page: vb_page_seg(p)? }),
+        _ => None,
+    }
+}
+
+/// The address of a vBulletin thread or board in the forum's own style, without the page part
+/// (`/forum/showthread.php?t=12`, `/showthread.php/12-title`, `/10-board/12-title.html`).
+pub fn vb_page1_path(url: &str) -> String {
+    let url = strip_wayback(url.trim()).replace("&amp;", "&");
+    let url = url.split('#').next().unwrap_or("");
+    let rel = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]).to_string(),
+        None => url.to_string(),
+    };
+    let (path, query) = rel.split_once('?').map_or((rel.as_str(), ""), |(p, q)| (p, q));
+    if path.ends_with("showthread.php") || path.ends_with("forumdisplay.php") {
+        let key = if path.ends_with("showthread.php") { ["t", "threadid"] } else { ["f", "forumid"] };
+        for kv in query.split('&') {
+            if let Some((k, v)) = kv.split_once('=') {
+                if key.contains(&k.to_ascii_lowercase().as_str()) {
+                    return format!("{path}?{}={v}", key[0]);
+                }
+            }
+        }
+        // vB 4 basic: ?12-title/page2
+        let first = query.split('&').next().unwrap_or("");
+        let first = first.split('/').next().unwrap_or("");
+        return if first.is_empty() { path.to_string() } else { format!("{path}?{first}") };
+    }
+    let mut segs: Vec<&str> = path.split('/').collect();
+    if segs.last().is_some_and(|s| s.is_empty()) {
+        segs.pop();
+    }
+    if segs.last().is_some_and(|s| vb_page_seg(s).is_some()) {
+        segs.pop();
+        return format!("{}/", segs.join("/")).replace("//", "/");
+    }
+    let joined = segs.join("/");
+    // vBSEO -2.html → .html
+    if let Some(stem) = joined.strip_suffix(".html") {
+        if let Some((head, n)) = stem.rsplit_once('-') {
+            if n.parse::<u32>().is_ok_and(|n| n >= 2) && head.rsplit('/').next().is_some_and(|f| f.contains('-')) {
+                if let Some(VbLink::Thread { page, .. }) = vb_link(&joined) {
+                    if page > 1 {
+                        return format!("{head}.html");
+                    }
+                }
+            }
+        }
+    }
+    if path.ends_with('/') { format!("{joined}/") } else { joined }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -789,4 +1010,41 @@ mod tests {
         assert_eq!(ipb_base_path("http://f.example/board/index.php?showforum=3").as_deref(), Some("/board/index.php?showforum=3"));
     }
 
+
+    #[test]
+    fn vb_links() {
+        use VbLink::*;
+        assert_eq!(vb_link("http://www.m3forum.net:80/m3forum/showthread.php?t=11247"), Some(Thread { id: 11247, page: 1 }));
+        assert_eq!(vb_link("showthread.php?t=11247&amp;page=3"), Some(Thread { id: 11247, page: 3 }));
+        assert_eq!(vb_link("http://f.example/showthread.php?s=abc&threadid=5"), Some(Thread { id: 5, page: 1 }));
+        assert_eq!(vb_link("showthread.php?p=91223#post91223"), Some(Post { id: 91223 }));
+        assert_eq!(vb_link("showthread.php?goto=newpost&t=973100"), None);
+        assert_eq!(vb_link("https://forums.ubisoft.com/showthread.php/1-Prop-sims-vs-Jet-sims/page2"), Some(Thread { id: 1, page: 2 }));
+        assert_eq!(vb_link("showthread.php/1-Prop-sims-vs-Jet-sims?p=5291773&viewfull=1#post5291773"), Some(Post { id: 5291773 }));
+        assert_eq!(vb_link("http://f.example/showthread.php?12-A-title/page4"), Some(Thread { id: 12, page: 4 }));
+        assert_eq!(vb_link("forumdisplay.php/24-1C-Maddox-Games"), Some(Forum { id: 24, page: 1 }));
+        assert_eq!(vb_link("forumdisplay.php?f=58&page=2"), Some(Forum { id: 58, page: 2 }));
+        assert_eq!(vb_link("member.php/49877-WalterNowi"), Some(Member { id: 49877 }));
+        assert_eq!(vb_link("member.php?u=4833"), Some(Member { id: 4833 }));
+        assert_eq!(vb_link("https://f.example/threads/12-title/page3"), Some(Thread { id: 12, page: 3 }));
+        assert_eq!(vb_link("https://f.example/threads/a-title.12/"), None); // XenForo
+        assert_eq!(vb_link("https://forums.hexus.net/general-discussion/138834-scan2hexus-free-shipping-setup-guide.html"), Some(Thread { id: 138834, page: 1 }));
+        assert_eq!(vb_link("https://forums.hexus.net/general-discussion/138834-scan2hexus-free-shipping-setup-guide-3.html"), Some(Thread { id: 138834, page: 3 }));
+        // Ambiguous by design: any /folder/12-words.html reads as a thread. Only vBSEO forums are
+        // listed with such prefixes, and the parser still checks the page content.
+        assert_eq!(vb_link("https://f.example/blog/2010-01-news.html"), Some(Thread { id: 2010, page: 1 }));
+        assert_eq!(vb_link("https://forums.hexus.net/10-patch-panels/9512-12-port-cat6-10-utp-patch-panel.html"), Some(Thread { id: 9512, page: 1 }));
+        assert_eq!(vb_link("https://f.example/10-board/9512-some-title-3.html"), Some(Thread { id: 9512, page: 3 }));
+        assert_eq!(vb_link("https://f.example/10-board/9512-some-title-post777.html"), Some(Post { id: 777 }));
+        assert_eq!(vb_link("https://f.example/10-board/"), Some(Forum { id: 10, page: 1 }));
+        assert_eq!(vb_link("https://f.example/10-board/index3.html"), Some(Forum { id: 10, page: 3 }));
+        assert_eq!(vb_link("http://forums.macnn.com/65/mac-desktops/455431/how-hot-does-your-quad-core/"), Some(Thread { id: 455431, page: 1 }));
+        assert_eq!(vb_link("http://forums.macnn.com/65/mac-desktops/455431/how-hot-does-your-quad-core/page-2/"), Some(Thread { id: 455431, page: 2 }));
+        assert_eq!(vb_link("http://forums.macnn.com/65/mac-desktops/"), Some(Forum { id: 65, page: 1 }));
+        assert_eq!(vb_page1_path("http://www.m3forum.net/m3forum/showthread.php?t=11247&page=2&s=x"), "/m3forum/showthread.php?t=11247");
+        assert_eq!(vb_page1_path("https://forums.ubisoft.com/showthread.php/1-Prop-sims-vs-Jet-sims/page2"), "/showthread.php/1-Prop-sims-vs-Jet-sims/");
+        assert_eq!(vb_page1_path("http://f.example/showthread.php?12-A-title/page4"), "/showthread.php?12-A-title");
+        assert_eq!(vb_page1_path("https://f.example/10-board/9512-some-title-3.html"), "/10-board/9512-some-title.html");
+        assert_eq!(vb_page1_path("http://forums.macnn.com/65/mac-desktops/455431/how-hot/page-2/"), "/65/mac-desktops/455431/how-hot/");
+    }
 }

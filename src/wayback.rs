@@ -209,6 +209,9 @@ pub fn capture_key(url: &str) -> Option<String> {
     if let Some(key) = vanilla_capture_key(raw) {
         return key;
     }
+    if let Some(key) = vb_capture_key(raw) {
+        return key;
+    }
     // Real query strings (not the XenForo 1 `index.php?route` form) mean filtered
     // or sorted listings, reply forms, etc. Skip them.
     let after_host = raw.split("://").nth(1).unwrap_or(raw);
@@ -259,6 +262,39 @@ fn vanilla_capture_key(raw: &str) -> Option<Option<String>> {
         VanillaLink::Category { id, page } if page > 1 => format!("/forums/{id}/page-{page}"),
         VanillaLink::Category { id, .. } => format!("/forums/{id}"),
     }))
+}
+
+/// vBulletin keys: `/threads/<t>[/page-N]`, `/forums/<f>[/page-N]`, `/posts/<p>`.
+/// `None` if not a vBulletin address; `Some(None)` for variants we skip (sorted or filtered
+/// listings, printable and single-post views, "go to new post" redirects, ...).
+fn vb_capture_key(raw: &str) -> Option<Option<String>> {
+    use crate::urls::{VbLink, vb_link};
+    let link = vb_link(raw)?;
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("showpost.php") {
+        return Some(None);
+    }
+    let query = raw.split('#').next().unwrap_or("").split_once('?').map_or("", |(_, q)| q);
+    let ok = |kv: &str| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        let k = k.to_ascii_lowercase();
+        match k.as_str() {
+            "t" | "threadid" | "p" | "postid" | "f" | "forumid" | "page" | "pagenumber" | "s" | "highlight" => true,
+            "pp" | "daysprune" | "order" | "sort" => v.is_empty() || k == "daysprune" && v == "-1",
+            _ => v.is_empty() || k.starts_with("utm_"), // vB 4 basic: `?12-title/page2`
+        }
+    };
+    if !query.replace("&amp;", "&").split('&').filter(|kv| !kv.is_empty()).all(ok) {
+        return Some(None);
+    }
+    Some(match link {
+        VbLink::Thread { id, page } if page > 1 => Some(format!("/threads/{id}/page-{page}")),
+        VbLink::Thread { id, .. } => Some(format!("/threads/{id}")),
+        VbLink::Post { id } => Some(format!("/posts/{id}")),
+        VbLink::Forum { id, page } if page > 1 => Some(format!("/forums/{id}/page-{page}")),
+        VbLink::Forum { id, .. } => Some(format!("/forums/{id}")),
+        VbLink::Member { .. } => None,
+    })
 }
 
 /// phpBB keys: `/threads/<t>[/start-N]`, `/forums/<f>[/start-N]`, `/posts/<p>`.
@@ -431,13 +467,16 @@ pub fn default_prefixes(host: &str, software: Software) -> Vec<String> {
         format!("{host}/?showforum="),
     ];
     let vanilla = [format!("{host}/discussion/"), format!("{host}/categories/")];
+    // vBSEO forums (addresses like /10-board/12-title.html) need --prefix with the board folders.
+    let vbulletin = [format!("{host}/showthread.php"), format!("{host}/forumdisplay.php"), format!("{host}/threads/"), format!("{host}/forums/")];
     match software {
         Software::Vanilla => vanilla.to_vec(),
+        Software::Vbulletin => vbulletin.to_vec(),
         Software::Xenforo => xenforo.to_vec(),
         Software::Phpbb => phpbb.to_vec(),
         Software::Smf => smf.to_vec(),
         Software::Ipb => ipb.to_vec(),
-        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).chain(vanilla).collect(),
+        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).chain(vanilla).chain(vbulletin).collect(),
     }
 }
 
