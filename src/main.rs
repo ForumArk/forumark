@@ -20,6 +20,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Put a built site (or one archive of it) into a single pack file, which a web server
+    /// can serve from directly: one file instead of one per page.
+    Pack {
+        /// The built site folder (the --out of `build`).
+        #[arg(long)]
+        dir: PathBuf,
+        /// The pack file to write, e.g. xkcd.pack.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Import saved HTML pages from disk.
     ImportHtml {
         /// HTML files to import.
@@ -293,6 +303,16 @@ fn main() -> Result<()> {
             for (status, n) in forumark::wayback::queue_status(store.conn())? {
                 println!("{status}: {n}");
             }
+        }
+        Cmd::Pack { dir, out } => {
+            let r = forumark::pack::pack_dir(&dir, &out)?;
+            println!(
+                "packed {} files into {} ({:.1} MB -> {:.1} MB)",
+                r.files,
+                out.display(),
+                r.bytes_in as f64 / 1e6,
+                r.bytes_out as f64 / 1e6
+            );
         }
         Cmd::Stats => {
             let s = Store::open(&cli.db)?.stats()?;
