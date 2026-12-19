@@ -60,3 +60,16 @@ fn vanilla_queue_keys() {
     // XenForo addresses keep their own keys.
     assert_eq!(k("https://f.example/threads/hello.12/"), Some("/threads/12".into()));
 }
+
+#[test]
+fn vanilla_author_after_picture_link() {
+    // Arc Games' theme: a picture-only profile link with data-userid comes before the name.
+    let html = fixture("vanilla_thread.html").replace(
+        r#"<span class="Author"><a href="/game/profile/tamsin" class="Username js-userCard" data-userid="331">tamsin</a></span>"#,
+        r#"<span class="Author"><a title="tamsin" href="/game/profile/tamsin" class="PhotoWrap js-userCard" data-userid="331"><img src="x.jpg" alt="tamsin"></a><a href="/game/profile/tamsin" class="Username">tamsin</a></span>"#,
+    );
+    let url = "https://forums.example.com/game/discussion/5120/lantern-room-puzzle-hints";
+    let Page::Thread(t) = parse_page(&html, url, Software::Auto).unwrap().unwrap() else { panic!("thread") };
+    let r = &t.posts[1];
+    assert_eq!((r.author.id, r.author.name.as_str()), (Some(331), "tamsin"));
+}
