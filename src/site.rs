@@ -147,6 +147,29 @@ fn snippet(text: &str, max: usize) -> String {
     }
 }
 
+/// One post as thread metadata needs it.
+struct PostText {
+    id: i64,
+    author: String,
+    /// The author's member page, relative to the archive (`members/12/`).
+    author_dir: Option<String>,
+    date: Option<String>,
+    text: String,
+}
+
+/// A stored date as schema.org wants it. Dates stored with a timezone are kept; forums that
+/// showed times without one (phpBB, Assembler Games) give only the day, since guessing a
+/// timezone could be hours off and Google warns about times without one.
+fn schema_date(d: &str) -> Option<String> {
+    // After "YYYY-MM-DDThh:mm:ss" and any fraction of a second: Z, +hh:mm or -hh:mm.
+    let tz = d.get(19..).is_some_and(|rest| matches!(rest.trim_start_matches(|c: char| c == '.' || c.is_ascii_digit()).chars().next(), Some('Z' | '+' | '-')));
+    match (tz, d.get(..10)) {
+        (true, _) => Some(d.to_string()),
+        (false, Some(day)) if day.as_bytes().get(4) == Some(&b'-') => Some(day.to_string()),
+        _ => None,
+    }
+}
+
 /// Text for a search-result description: drops code banners like `//=====`
 /// and the "Code:" labels XenForo puts above code blocks.
 fn description_text(text: &str) -> String {
@@ -608,7 +631,7 @@ impl<'a> Builder<'a> {
             }
             let mut by_page: BTreeMap<u32, Vec<PostView>> = BTreeMap::new();
             // Plain text, author and date per post, for descriptions and structured data.
-            let mut text_by_page: BTreeMap<u32, Vec<(String, Option<String>, String)>> = BTreeMap::new();
+            let mut text_by_page: BTreeMap<u32, Vec<PostText>> = BTreeMap::new();
             type PostRow = (i64, u32, Option<i64>, String, Option<String>, String, String);
             let rows: Vec<PostRow> = posts_stmt
                 .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
@@ -619,7 +642,13 @@ impl<'a> Builder<'a> {
                 let text = self.removals.scrub(&hide_emails(&post_text(&body, text)));
                 let author = hide_emails(&author);
                 let body = self.removals.scrub(&hide_emails(&clean_post_html(&body, &self.links)));
-                text_by_page.entry(page).or_default().push((author.clone(), posted_at.clone(), text));
+                text_by_page.entry(page).or_default().push(PostText {
+                    id: pid,
+                    author: author.clone(),
+                    author_dir: author_id.map(|u| local_href("", "members", u, 1)),
+                    date: posted_at.clone(),
+                    text,
+                });
                 by_page.entry(page).or_default().push(PostView {
                     id: pid,
                     author,
@@ -629,6 +658,26 @@ impl<'a> Builder<'a> {
                     attachments: atts.remove(&pid).unwrap_or_default(),
                 });
             }
+            // "12 replies, 2014–2016": tells a searcher what kind of page this is before they click.
+            let summary = {
+                let posts: usize = text_by_page.values().map(Vec::len).sum();
+                let years: Vec<&str> = text_by_page.values().flatten().filter_map(|p| p.date.as_deref()).filter(|d| d.len() >= 4).map(|d| &d[..4]).collect();
+                let span = match (years.iter().min(), years.iter().max()) {
+                    (Some(a), Some(b)) if a != b => format!("{a}–{b}"),
+                    (Some(a), _) => a.to_string(),
+                    _ => String::new(),
+                };
+                // With pages missing the preserved posts undercount the replies: say how long
+                // the thread was instead.
+                let complete = text_by_page.len() as u32 >= total_pages.max(1);
+                let replies = match (complete, posts.saturating_sub(1)) {
+                    (false, _) => format!("{} pages", total_pages.max(1)),
+                    (true, 0) => String::new(),
+                    (true, 1) => "1 reply".to_string(),
+                    (true, n) => format!("{n} replies"),
+                };
+                [replies, span].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
+            };
             let max_page = by_page.keys().copied().max().unwrap_or(1);
             let total = total_pages.max(max_page).max(1);
             let crumbs = forum_id.map(|f| self.forum_chain(f)).unwrap_or_default();
@@ -656,7 +705,7 @@ impl<'a> Builder<'a> {
                 };
                 let dir = local_href("", "threads", tid, page);
                 let texts = text_by_page.remove(&page).unwrap_or_default();
-                let meta = self.thread_meta(&title, &original_thread, &dir, page, &texts);
+                let meta = self.thread_meta(&title, &original_thread, &dir, page, &texts, &summary);
                 self.render("thread.html", &dir, ctx, meta)?;
                 self.report.thread_pages += 1;
             }
@@ -665,51 +714,55 @@ impl<'a> Builder<'a> {
     }
 
     /// Description, sitemap date and structured data for one thread page.
-    /// `texts` holds (author, date, plain text) for each post on the page.
-    fn thread_meta(
-        &self,
-        title: &str,
-        original: &str,
-        dir: &str,
-        page: u32,
-        texts: &[(String, Option<String>, String)],
-    ) -> PageMeta {
-        let Some((first_author, first_date, first_text)) = texts.first() else {
+    /// `texts` holds each post on the page; `summary` is e.g. "12 replies, 2014–2016".
+    fn thread_meta(&self, title: &str, original: &str, dir: &str, page: u32, texts: &[PostText], summary: &str) -> PageMeta {
+        let Some(first) = texts.first() else {
             // "Not preserved" pages have nothing to offer a search engine.
             return PageMeta { noindex: true, ..Default::default() };
         };
         let description = {
-            let s = snippet(&description_text(first_text), 155);
-            if s.chars().count() < 40 { format!("{title}: archived thread from the {}.", self.opts.title) } else { s }
+            let lead = if summary.is_empty() { String::new() } else { format!("{summary} · ") };
+            let s = snippet(&description_text(&first.text), 155usize.saturating_sub(lead.chars().count()).max(60));
+            if s.chars().count() < 40 { format!("{lead}{title}: archived thread from the {}.", self.opts.title) } else { format!("{lead}{s}") }
         };
-        let lastmod = texts.iter().filter_map(|(_, d, _)| d.clone()).max();
-        // Google reads forum threads from schema.org DiscussionForumPosting markup.
+        let lastmod = texts.iter().filter_map(|p| p.date.clone()).max();
+        // Google reads forum threads from schema.org DiscussionForumPosting markup. It asks for a
+        // url per author (their member page) and per comment, and dates with a timezone.
         let jsonld = match (page, self.canonical(dir)) {
             (1, Some(url)) => {
-                let person = |name: &str| json!({ "@type": "Person", "name": name });
+                let person = |p: &PostText| {
+                    let mut o = json!({ "@type": "Person", "name": p.author });
+                    if let Some(u) = p.author_dir.as_deref().and_then(|d| self.canonical(d)) {
+                        o["url"] = json!(u);
+                    }
+                    o
+                };
+                let dated = |mut o: serde_json::Value, p: &PostText| {
+                    if let Some(d) = p.date.as_deref().and_then(schema_date) {
+                        o["datePublished"] = json!(d);
+                    }
+                    o
+                };
                 let comments: Vec<_> = texts
                     .iter()
                     .skip(1)
                     .take(30)
-                    .map(|(a, d, t)| {
-                        json!({ "@type": "Comment", "author": person(a), "datePublished": d, "text": snippet(t, 500) })
+                    .map(|p| {
+                        let c = json!({ "@type": "Comment", "url": format!("{url}#post-{}", p.id), "author": person(p), "text": snippet(&p.text, 500) });
+                        dated(c, p)
                     })
                     .collect();
-                let mut post = json!({
+                let post = json!({
                     "@context": "https://schema.org",
                     "@type": "DiscussionForumPosting",
                     "headline": title,
                     "url": url,
-                    "author": person(first_author),
-                    "datePublished": first_date,
-                    "text": snippet(first_text, 1500),
+                    "author": person(first),
+                    "text": snippet(&first.text, 1500),
                     "isBasedOn": original,
                     "comment": comments,
                 });
-                if first_date.is_none() {
-                    post.as_object_mut().map(|o| o.remove("datePublished"));
-                }
-                Some(json_for_script(&post))
+                Some(json_for_script(&dated(post, first)))
             }
             _ => None,
         };
@@ -1092,6 +1145,17 @@ mod tests {
         assert!(js.contains("await Promise.all(f.map(L=>"), "the Pagefind UI patch no longer applies");
         assert!(dir.join("pagefind-1").is_dir());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn schema_dates_never_guess_a_timezone() {
+        assert_eq!(schema_date("2017-08-23T17:46:49+00:00").as_deref(), Some("2017-08-23T17:46:49+00:00"));
+        assert_eq!(schema_date("2017-08-23T17:46:49Z").as_deref(), Some("2017-08-23T17:46:49Z"));
+        assert_eq!(schema_date("2017-08-23T17:46:49.123-05:00").as_deref(), Some("2017-08-23T17:46:49.123-05:00"));
+        assert_eq!(schema_date("2016-09-28T05:04:00").as_deref(), Some("2016-09-28"));
+        assert_eq!(schema_date("2016-09-28T05:04:00.500").as_deref(), Some("2016-09-28"));
+        assert_eq!(schema_date("2016-09-28").as_deref(), Some("2016-09-28"));
+        assert_eq!(schema_date("yesterday"), None);
     }
 
     #[test]

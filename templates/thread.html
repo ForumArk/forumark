@@ -1,6 +1,8 @@
 {% extends "base.html" %}
 {% import "macros.html" as m %}
 {% block title %}{{ thread.title }}{% if pager.current > 1 %} (page {{ pager.current }}){% endif %} · {{ site.title }}{% endblock %}
+{# Search results show the site name on their own; on threads the title room goes to the thread. #}
+{% block site_suffix %}{% endblock %}
 {% block main %}
 <article{% if not missing %} data-pagefind-body{% endif %}>
 <h1 data-pagefind-meta="title">{{ thread.title }}</h1>
