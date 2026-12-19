@@ -162,3 +162,8 @@ main { padding-bottom: 2rem; }
 /* Long URLs in excerpts or titles must wrap, or phones get a sideways-scrolling page. */
 #search .pagefind-ui__result-excerpt, #search .pagefind-ui__result-link { overflow-wrap: anywhere; }
 #search mark { background: var(--accent-soft); color: var(--text); border-radius: 2px; padding: 0 1px; }
+
+/* About this forum */
+.about-text, .about-numbers { max-width: 46rem; line-height: 1.6; }
+.about-text h2, .about-numbers h2 { margin-top: 1.6em; }
+.about-numbers { border-top: 1px solid var(--line); margin-top: 2em; }

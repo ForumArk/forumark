@@ -49,8 +49,8 @@
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>{{ site.notice }} Original site: {{ site.origin }}</p>
-    <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with <a href="{{ site.project_url }}">Forum Ark</a>{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About</a>{% endif %}</p>
+    <p>{{ site.notice }} Original site: {{ site.origin }}{% if site.has_about_page %} · <a href="{{ site.base }}about/">About this forum</a>{% endif %}</p>
+    <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with <a href="{{ site.project_url }}">Forum Ark</a>{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About Forum Ark</a>{% endif %}</p>
   </div>
 </footer>
 </body>

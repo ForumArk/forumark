@@ -27,6 +27,7 @@ fn options(out: &std::path::Path) -> BuildOptions {
         removal_url: Some("/legal/removal/".into()),
         privacy_url: None,
         about_url: None,
+        about_page: None,
         notice: "notice".into(),
         threads_per_page: 50,
         skip_search: true,
@@ -201,4 +202,32 @@ fn home_page_lists_popular_threads() {
     assert!(list.contains("5 pages · Plugins")); // pages missing: show the length in pages
     assert!(list.contains("29 replies · Plugins"));
     assert!(list.contains(r#"href="/rm/threads/30/""#));
+}
+
+#[test]
+fn about_page_shows_text_and_numbers() {
+    let store = sample_store();
+    let out = tempfile::tempdir().unwrap();
+    let mut opts = options(out.path());
+    opts.about_page = Some(
+        "<h2>History</h2><p>Opened in 2006. <a href=\"https://example.org/news\">News</a></p><script>alert(1)</script><p onclick=\"x()\">Closed.</p>".into(),
+    );
+    build(&store, &opts).unwrap();
+    let about = std::fs::read_to_string(out.path().join("about/index.html")).unwrap();
+    assert!(about.contains("<h2>History</h2>"));
+    assert!(about.contains(r#"href="https://example.org/news""#));
+    assert!(!about.contains("alert(1)"));
+    assert!(!about.contains("onclick"));
+    assert!(about.contains("In this archive"));
+    let home = std::fs::read_to_string(out.path().join("index.html")).unwrap();
+    assert!(home.contains(r#"href="/rm/about/""#));
+    let sitemap = std::fs::read_to_string(out.path().join("sitemap.xml")).unwrap_or_default()
+        + &std::fs::read_dir(out.path()).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().starts_with("sitemap-")).map(|e| std::fs::read_to_string(e.path()).unwrap()).collect::<String>();
+    assert!(sitemap.contains("/rm/about/"));
+
+    // Without the option there is no page and no link.
+    let out2 = tempfile::tempdir().unwrap();
+    build(&store, &options(out2.path())).unwrap();
+    assert!(!out2.path().join("about").exists());
+    assert!(!std::fs::read_to_string(out2.path().join("index.html")).unwrap().contains("/rm/about/"));
 }

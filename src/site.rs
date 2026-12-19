@@ -55,6 +55,9 @@ pub struct BuildOptions {
     pub removal_url: Option<String>,
     pub privacy_url: Option<String>,
     pub about_url: Option<String>,
+    /// "About this forum" text (an HTML fragment: history, closure, where people went).
+    /// When set, the archive gets an `about/` page with this text plus its own numbers.
+    pub about_page: Option<String>,
     /// Short notice shown in the footer of every page.
     pub notice: String,
     pub threads_per_page: usize,
@@ -233,6 +236,7 @@ struct Site<'a> {
     removal_url: Option<&'a str>,
     privacy_url: Option<&'a str>,
     about_url: Option<&'a str>,
+    has_about_page: bool,
     project_url: &'static str,
     see_also_name: Option<&'a str>,
     see_also_url: Option<&'a str>,
@@ -373,6 +377,19 @@ fn escape_html(s: &str) -> String {
     out
 }
 
+/// The about text is written by the archive's owner, but still goes through a strict
+/// sanitizer: headings, paragraphs, lists, emphasis and links only.
+fn about_html(text: &str) -> String {
+    let tags: std::collections::HashSet<&str> =
+        ["h2", "h3", "p", "ul", "ol", "li", "a", "strong", "em", "br", "blockquote"].into_iter().collect();
+    ammonia::Builder::default()
+        .tags(tags)
+        .link_rel(Some("noopener"))
+        .url_schemes(["http", "https", "mailto"].into_iter().collect())
+        .clean(text)
+        .to_string()
+}
+
 fn env() -> Result<Environment<'static>> {
     let mut env = Environment::new();
     env.set_formatter(|out, _state, value| {
@@ -392,6 +409,7 @@ fn env() -> Result<Environment<'static>> {
     env.add_template("thread.html", include_str!("../templates/thread.html"))?;
     env.add_template("member.html", include_str!("../templates/member.html"))?;
     env.add_template("search.html", include_str!("../templates/search.html"))?;
+    env.add_template("about.html", include_str!("../templates/about.html"))?;
     env.add_template("settings.html", include_str!("../templates/settings.html"))?;
     env.add_template("collection.html", include_str!("../templates/collection.html"))?;
     env.add_template("collection_group.html", include_str!("../templates/collection_group.html"))?;
@@ -448,6 +466,7 @@ impl<'a> Builder<'a> {
             removal_url: self.opts.removal_url.as_deref(),
             privacy_url: self.opts.privacy_url.as_deref(),
             about_url: self.opts.about_url.as_deref(),
+            has_about_page: self.opts.about_page.is_some(),
             project_url: crate::PROJECT_URL,
             see_also_name: self.opts.see_also.as_ref().map(|s| s.0.as_str()),
             see_also_url: self.opts.see_also.as_ref().map(|s| s.1.as_str()),
@@ -526,6 +545,37 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// The "About this forum" page: the owner's text, then what this archive holds.
+    fn build_about(&mut self) -> Result<()> {
+        let Some(text) = &self.opts.about_page else { return Ok(()) };
+        let body = about_html(text);
+        let stats = Store::stats_of(self.conn)?;
+        let (first, last): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT MIN(posted_at), MAX(posted_at) FROM posts
+             WHERE posted_at GLOB '[12][0-9][0-9][0-9]-[01][0-9]-*'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let month = |d: Option<String>| {
+            d.and_then(|d| chrono::NaiveDate::parse_from_str(d.get(..10)?, "%Y-%m-%d").ok())
+                .map(|d| d.format("%B %Y").to_string())
+        };
+        let name = self.opts.title.trim_end_matches(" Archive").to_string();
+        let description = format!(
+            "About the {name}: its history, how it closed and what this archive of {} threads holds.",
+            stats.threads
+        );
+        let ctx = context! {
+            site => v(self.site()),
+            crumbs => v(vec![Crumb { title: "About this forum".into(), href: format!("{}about/", self.opts.base) }]),
+            body => Value::from_safe_string(body),
+            stats => v(context! { threads => group_digits(stats.threads), posts => group_digits(stats.posts), users => group_digits(stats.users) }),
+            first_post => month(first),
+            last_post => month(last),
+        };
+        self.render("about.html", "about", ctx, PageMeta { description: Some(description), ..Default::default() })
+    }
+
     fn build_index(&mut self) -> Result<()> {
         #[derive(Serialize)]
         struct Category {
@@ -560,7 +610,7 @@ impl<'a> Builder<'a> {
             crumbs => v(Vec::<Crumb>::new()),
             categories => v(categories),
             collections => v(self.collection_cards.clone()),
-            stats => v(context! { threads => stats.threads, posts => stats.posts, users => stats.users }),
+            stats => v(context! { threads => group_digits(stats.threads), posts => group_digits(stats.posts), users => group_digits(stats.users) }),
             popular => v(self.popular_threads(10)?),
         };
         self.render("index.html", "", ctx, PageMeta { description: Some(description), ..Default::default() })
@@ -1086,6 +1136,7 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
 
     b.build_collections()?;
     b.build_index()?;
+    b.build_about()?;
     b.build_forums()?;
     b.build_threads()?;
     b.build_members()?;

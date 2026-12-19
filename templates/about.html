@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}About this forum · {{ site.title }}{% endblock %}
+{% block main %}
+<h1>About this forum</h1>
+<div class="about-text">
+{{ body }}
+</div>
+<section class="about-numbers">
+  <h2>In this archive</h2>
+  <ul>
+    <li>{{ stats.threads }} threads, {{ stats.posts }} posts and {{ stats.users }} members, rebuilt from copies the <a href="https://web.archive.org/" rel="noopener">Wayback Machine</a> saved over the years.</li>
+    {% if first_post and last_post %}<li>Posts from {{ first_post }} to {{ last_post }}.</li>{% endif %}
+    <li>Original address: {{ site.origin }}</li>
+    {% if site.see_also_url %}<li><a href="{{ site.see_also_url }}" rel="noopener">{{ site.see_also_name }}</a> has a more complete archive of this forum.</li>{% endif %}
+  </ul>
+  <p class="summary">Some threads and pages were never saved, so this copy is not complete. Images are shown from the Wayback Machine, not stored here.</p>
+</section>
+{% endblock %}
