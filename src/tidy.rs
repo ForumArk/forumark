@@ -223,6 +223,77 @@ pub fn staff_notes(html: &str) -> Cow<'_, str> {
     if s == html { Cow::Borrowed(html) } else { Cow::Owned(s) }
 }
 
+/// The byte a character stands for when UTF-8 text was wrongly read as Windows-1252
+/// (or Latin-1): "Ã©" are the two bytes of "é". Only non-ASCII characters count.
+fn mojibake_byte(c: char) -> Option<u8> {
+    let b = match c {
+        '\u{80}'..='\u{FF}' => c as u32 as u8,
+        '€' => 0x80, '‚' => 0x82, 'ƒ' => 0x83, '„' => 0x84, '…' => 0x85, '†' => 0x86, '‡' => 0x87,
+        'ˆ' => 0x88, '‰' => 0x89, 'Š' => 0x8A, '‹' => 0x8B, 'Œ' => 0x8C, 'Ž' => 0x8E,
+        '\u{2018}' => 0x91, '\u{2019}' => 0x92, '\u{201C}' => 0x93, '\u{201D}' => 0x94, '•' => 0x95,
+        '–' => 0x96, '—' => 0x97, '˜' => 0x98, '™' => 0x99, 'š' => 0x9A, '›' => 0x9B, 'œ' => 0x9C,
+        'ž' => 0x9E, 'Ÿ' => 0x9F,
+        _ => return None,
+    };
+    Some(b)
+}
+
+/// Repair text that was garbled before it was archived: some forums (RPG Maker Central,
+/// xkcd, HBGames) stored UTF-8 as if it were Windows-1252, so "Pokémon" shows as
+/// "PokÃ©mon" and "–" as "â€“". Only character groups that turn into valid UTF-8 again
+/// are changed; a lone "é" or "Ã" stays as it is.
+pub fn fix_mojibake(text: &str) -> Cow<'_, str> {
+    // Some text was garbled twice or three times ("fÃƒÆ’Ã‚Â¼r"): repeat while it helps.
+    let mut cur: Cow<'_, str> = Cow::Borrowed(text);
+    for _ in 0..3 {
+        match fix_once(&cur) {
+            Cow::Owned(next) => cur = Cow::Owned(next),
+            Cow::Borrowed(_) => break,
+        }
+    }
+    cur
+}
+
+fn fix_once(text: &str) -> Cow<'_, str> {
+    // Fast path: every garbled sequence starts with one of these lead characters.
+    if !text.chars().any(|c| ('\u{C2}'..='\u{F4}').contains(&c)) {
+        return Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        let need = match mojibake_byte(c) {
+            Some(0xC2..=0xDF) => 2,
+            Some(0xE0..=0xEF) => 3,
+            Some(0xF0..=0xF4) => 4,
+            _ => 0,
+        };
+        if need > 0 && i + need <= chars.len() {
+            let bytes: Option<Vec<u8>> = chars[i..i + need].iter().map(|&c| mojibake_byte(c)).collect();
+            if let Some(Ok(fixed)) = bytes.as_deref().map(std::str::from_utf8) {
+                out.push_str(fixed);
+                changed = true;
+                i += need;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    if changed { Cow::Owned(out) } else { Cow::Borrowed(text) }
+}
+
+/// [`fix_mojibake`] for an owned string (database rows).
+pub fn fix_text(text: String) -> String {
+    match fix_mojibake(&text) {
+        Cow::Borrowed(_) => text,
+        Cow::Owned(fixed) => fixed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,4 +336,22 @@ mod tests {
         assert!(smilies_to_emoji(ipb2).contains("😊"));
     }
 
+
+    #[test]
+    fn repairs_garbled_utf8() {
+        use super::fix_mojibake;
+        assert_eq!(fix_mojibake("PokÃ©mon Master Anew!"), "Pokémon Master Anew!");
+        assert_eq!(fix_mojibake("Crystal Engine â€“ PokÃ©mon"), "Crystal Engine – Pokémon");
+        assert_eq!(fix_mojibake("[RÃ©solu] FÃ³mhar"), "[Résolu] Fómhar");
+        assert_eq!(fix_mojibake("weâ€™re"), "we’re");
+        assert_eq!(fix_mojibake("fÃƒÆ’Ã‚Â¼r"), "für"); // garbled three times
+        assert_eq!(fix_mojibake("bullyÃ¢â‚¬â„¢s"), "bully’s"); // twice
+        // Real accented text is left alone.
+        for ok in ["café", "Ägypten für Ärzte", "São Paulo", "naïve résumé", "Ã alone", "plain"] {
+            assert!(matches!(fix_mojibake(ok), std::borrow::Cow::Borrowed(_)), "{ok}");
+        }
+        // Mixed: correct and garbled in one string.
+        assert_eq!(fix_mojibake("café vs cafÃ©"), "café vs café");
+    }
 }
+
