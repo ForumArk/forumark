@@ -115,13 +115,17 @@ fn parse_posts(root: ElementRef, thread_id: i64) -> Vec<Post> {
             continue;
         };
         let Some(body) = first(item, "div.Item-Body div.Message, div.Message.userContent, div.Message") else { continue };
-        let author_link = first(item, ".Author a.Username, .Author a[data-userid], a.Username");
-        let name = author_link
+        // The name link; some themes put a picture-only profile link (with data-userid)
+        // before it, so links without text don't count.
+        let name = item
+            .select(&sel(".Author a.Username, a.Username, .Author a[data-userid]"))
             .map(visible_text)
-            .or_else(|| first(item, ".Author, .Username").map(visible_text))
-            .filter(|n| !n.is_empty())
+            .find(|n| !n.is_empty())
+            .or_else(|| first(item, ".Author, .Username").map(visible_text).filter(|n| !n.is_empty()))
             .unwrap_or_else(|| "Guest".to_string());
-        let user_id = author_link.and_then(|a| a.value().attr("data-userid")).and_then(|v| v.parse().ok()).filter(|&n: &i64| n > 0);
+        let user_id = item
+            .select(&sel(".Author a[data-userid], a.Username[data-userid], a[data-userid]"))
+            .find_map(|a| a.value().attr("data-userid").and_then(|v| v.parse::<i64>().ok()).filter(|&n| n > 0));
         let posted_at = first(item, ".DateCreated time[datetime], time[datetime]")
             .and_then(|t| t.value().attr("datetime"))
             .and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok())
