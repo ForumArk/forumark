@@ -53,5 +53,18 @@
     <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with <a href="{{ site.project_url }}">Forum Ark</a>{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About Forum Ark</a>{% endif %}</p>
   </div>
 </footer>
+<script>
+  // "Jump to page" on long threads and boards (hidden without JavaScript).
+  document.querySelectorAll('.pager-jump').forEach(function (f) {
+    f.hidden = false;
+    f.addEventListener('submit', function (e) {
+      e.preventDefault();
+      var n = parseInt(f.querySelector('input').value, 10), total = parseInt(f.dataset.total, 10);
+      if (!(n >= 1)) return;
+      n = Math.min(n, total);
+      location.href = n === 1 ? f.dataset.first : f.dataset.pattern.replace('{n}', n);
+    });
+  });
+</script>
 </body>
 </html>
