@@ -55,10 +55,11 @@ fn builds_site_with_local_links_and_missing_pages() {
     assert!(page2.contains(r#"href="/rm/members/777/""#));
     assert!(page2.contains(r#"href="/rm/threads/4242/page-3/""#));
     assert!(!page2.contains("My signature"));
-    // Site name in the title, link-preview tags without it in og:title.
+    // Thread titles end with the archive name only (search results show the site name on
+    // their own); og:title is the same.
     let title = page2.split_once("<title>").unwrap().1.split_once("</title>").unwrap().0;
-    assert!(title.ends_with(" · Test Archive · Forum Ark"), "{title}");
-    let og = format!(r#"<meta property="og:title" content="{}">"#, title.trim_end_matches(" · Forum Ark"));
+    assert_eq!(title, "MZ Simple Lighting Plugin (page 2) · Test Archive");
+    let og = format!(r#"<meta property="og:title" content="{title}">"#);
     assert!(page2.contains(&og), "missing {og}");
     assert!(page2.contains(r#"<meta property="og:site_name" content="Forum Ark">"#));
     assert!(page2.contains(r#"<meta property="og:image" content="https://archive.example.org/assets/og.png">"#));
@@ -94,6 +95,17 @@ fn builds_site_with_local_links_and_missing_pages() {
     let page2 = std::fs::read_to_string(out.path().join("threads/4242/page-2/index.html")).unwrap();
     assert!(page2.contains(r#"<link rel="canonical" href="https://archive.example.org/rm/threads/4242/page-2/">"#));
     assert!(page2.contains(r#"<meta name="description" content=""#));
+    // The description leads with the thread's size and years; with pages missing it gives
+    // the page count rather than an undercounted number of replies.
+    assert!(page2.contains(r#"<meta name="description" content="3 pages, 2021 · Version 1.2 is out!"#));
+    // Structured data: a url for every author (member page) and comment, no guessed timezones.
+    let first = std::fs::read_to_string(out.path().join("threads/31337/index.html")).unwrap();
+    let ld = first.split_once("application/ld+json\">").unwrap().1.split_once("</script>").unwrap().0;
+    assert!(ld.contains(r#""url":"https://archive.example.org/rm/members/88/""#));
+    assert!(ld.contains(r#""url":"https://archive.example.org/rm/threads/31337/#post-500101""#));
+    assert!(ld.contains(r#""datePublished":"2015-01-01T00:00:00+00:00""#) && ld.contains(r#""datePublished":"2015-01-02""#));
+    let desc = first.split_once(r#"name="description" content=""#).unwrap().1.split_once('"').unwrap().0;
+    assert_eq!(desc, "4 pages, 2015 · Old Battle System Help: archived thread from the Test Archive.");
     assert!(missing.contains(r#"<meta name="robots" content="noindex">"#));
     let member = std::fs::read_to_string(out.path().join("members/777/index.html")).unwrap();
     assert!(member.contains("noindex"));

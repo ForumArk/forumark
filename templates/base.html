@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{% block title %}{{ site.title }}{% endblock %}{% if site.site_name %} · {{ site.site_name }}{% endif %}</title>
+<title>{% block title %}{{ site.title }}{% endblock %}{% block site_suffix %}{% if site.site_name %} · {{ site.site_name }}{% endif %}{% endblock %}</title>
 {% if page.description %}<meta name="description" content="{{ page.description }}">
 {% endif %}{% if page.noindex %}<meta name="robots" content="noindex">
 {% endif %}{% if page.canonical %}<link rel="canonical" href="{{ page.canonical }}">
