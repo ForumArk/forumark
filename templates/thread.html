@@ -41,7 +41,8 @@
     var a = document.createElement('a');
     a.className = 'img-missing'; a.rel = 'nofollow';
     a.href = orig === src ? src : 'https://web.archive.org/web/2/' + orig;
-    a.textContent = 'Image not preserved' + (img.alt && img.alt.length < 80 && !/^(image|img|photo|picture)$/i.test(img.alt) ? ': ' + img.alt : '');
+    var alt = (img.alt || '').replace(/[\u200b\[\]]/g, '').trim();
+    a.textContent = 'Image not preserved' + (alt && alt.length < 80 && !/^(image|img|photo|picture|attach(ed)? ?image|attachment)$/i.test(alt) ? ': ' + alt : '');
     img.replaceWith(a);
   }
   document.querySelectorAll('.post-body img').forEach(function (img) {
