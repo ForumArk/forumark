@@ -28,6 +28,7 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::json;
 
+use crate::tidy::fix_text;
 use crate::removals::{Applied, Removals, hide_emails};
 use crate::sanitize::{KnownPages, LinkContext, clean_post_html, local_href};
 use crate::store::Store;
@@ -629,7 +630,7 @@ impl<'a> Builder<'a> {
               LIMIT 3000",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
+            Ok((r.get::<_, i64>(0)?, fix_text(r.get::<_, String>(1)?), r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
         })?;
         let mut per_board: HashMap<Option<i64>, usize> = HashMap::new();
         let mut out = Vec::new();
@@ -703,7 +704,7 @@ impl<'a> Builder<'a> {
                     } else {
                         self.links.wayback(&self.links.original(&path), false)
                     };
-                    Ok(Row { title: r.get(1)?, href, author: hide_emails(&r.get::<_, String>(3)?), posts: n, last: display_date(last.as_deref()) })
+                    Ok(Row { title: fix_text(r.get(1)?), href, author: hide_emails(&r.get::<_, String>(3)?), posts: n, last: display_date(last.as_deref()) })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             let subforums: Vec<ForumLink> = self.children(Some(id)).iter().map(|c| self.forum_link(c)).collect();
@@ -758,7 +759,7 @@ impl<'a> Builder<'a> {
                 "SELECT t.id, t.title, t.path, t.forum_id, t.total_pages FROM threads t
                   WHERE EXISTS (SELECT 1 FROM posts p WHERE p.thread_id = t.id) ORDER BY t.id",
             )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .query_map([], |r| Ok((r.get(0)?, fix_text(r.get(1)?), r.get(2)?, r.get(3)?, r.get(4)?)))?
             .collect::<rusqlite::Result<_>>()?;
 
         let mut posts_stmt = self.conn.prepare(
@@ -783,6 +784,7 @@ impl<'a> Builder<'a> {
                 .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
                 .collect::<rusqlite::Result<_>>()?;
             for (pid, page, author_id, author, posted_at, body, text) in rows {
+                let (body, text) = (fix_text(body), fix_text(text));
                 // Email addresses people wrote in posts are hidden, and removed members' names
                 // are taken out of quotes.
                 let text = self.removals.scrub(&hide_emails(&post_text(&body, text)));
@@ -952,7 +954,7 @@ impl<'a> Builder<'a> {
                 let mut rows: Vec<(String, Row)> = stmt
                     .query_map([fid], |r| {
                         let tid: i64 = r.get(0)?;
-                        let title: String = r.get(1)?;
+                        let title: String = fix_text(r.get(1)?);
                         let path: String = r.get(2)?;
                         let n: i64 = r.get(4)?;
                         let started: Option<String> = r.get(5)?;
@@ -1036,7 +1038,7 @@ impl<'a> Builder<'a> {
         for (uid, name) in users {
             let threads: Vec<Row> = stmt
                 .query_map(params![uid], |r| {
-                    Ok(Row { href: local_href(&self.opts.base, "threads", r.get(0)?, 1), title: r.get(1)?, posts: r.get(2)? })
+                    Ok(Row { href: local_href(&self.opts.base, "threads", r.get(0)?, 1), title: fix_text(r.get(1)?), posts: r.get(2)? })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
             let total: i64 = threads.iter().map(|t| t.posts).sum();
@@ -1064,7 +1066,7 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
 
     let forums: HashMap<i64, ForumRow> = conn
         .prepare("SELECT id, title, path, parent_id FROM forums")?
-        .query_map([], |r| Ok(ForumRow { id: r.get(0)?, title: r.get(1)?, path: r.get(2)?, parent_id: r.get(3)? }))?
+        .query_map([], |r| Ok(ForumRow { id: r.get(0)?, title: fix_text(r.get(1)?), path: r.get(2)?, parent_id: r.get(3)? }))?
         .map(|r| r.map(|f| (f.id, f)))
         .collect::<rusqlite::Result<_>>()?;
     let thread_counts: HashMap<i64, i64> = conn
