@@ -110,6 +110,7 @@ main { padding-bottom: 2rem; }
 .site-footer p { margin: .3rem 0; }
 
 @media (max-width: 44rem) {
+  .popular .forum-list li { flex-direction: column; gap: .15rem; }
   .header-search { display: none; } .search-link-mobile { display: inline; }
   .post { grid-template-columns: 1fr; }
   .post-author { flex-direction: row; text-align: left; padding: .6rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); }

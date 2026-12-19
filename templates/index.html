@@ -8,6 +8,14 @@
 {% for c in collections %}<a class="collection-card" href="{{ c.href }}"><strong>{{ c.title }}</strong><span class="count">{{ c.threads }} threads, A–Z</span><span class="groups">{{ c.groups|join(" · ") }}</span></a>{% endfor %}
 </div>
 {% endif %}
+{% if popular %}
+<section class="category popular">
+  <h2>Popular threads</h2>
+  <ol class="forum-list">
+  {% for t in popular %}<li><a href="{{ t.href }}">{{ t.title }}</a> <span class="count">{{ t.size }}{% if t.board %} · {{ t.board }}{% endif %}</span></li>{% endfor %}
+  </ol>
+</section>
+{% endif %}
 {% for cat in categories %}
 <section class="category">
   <h2>{{ cat.title }}</h2>

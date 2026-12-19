@@ -310,6 +310,45 @@ impl ForumRow {
 }
 
 #[derive(Serialize)]
+struct PopularThread {
+    title: String,
+    href: String,
+    board: String,
+    size: String,
+}
+
+/// Boards of forum games, role-play games and spam, where threads grow huge by counting
+/// or one-word posts.
+fn is_game_board(title: &str) -> bool {
+    let t = title.to_lowercase();
+    ["forum game", "fun and games", "fun & games", "anarchy", "spam", "mafia", "word game", "post game"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+/// Forum games in ordinary boards ("The last post wins!") and adult threads: kept in the
+/// archive, but not put forward on the home page.
+fn is_game_or_nsfw_thread(title: &str) -> bool {
+    let t = title.to_lowercase();
+    ["forum game", "last post", "count to", "word association", "take a word", "nsfw", "18+"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+/// 12345 -> "12,345".
+fn group_digits(n: i64) -> String {
+    let s = n.abs().to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    if n < 0 { format!("-{out}") } else { out }
+}
+
+#[derive(Serialize)]
 struct ForumLink {
     title: String,
     href: String,
@@ -522,8 +561,65 @@ impl<'a> Builder<'a> {
             categories => v(categories),
             collections => v(self.collection_cards.clone()),
             stats => v(context! { threads => stats.threads, posts => stats.posts, users => stats.users }),
+            popular => v(self.popular_threads(10)?),
         };
         self.render("index.html", "", ctx, PageMeta { description: Some(description), ..Default::default() })
+    }
+
+    /// "Popular threads" for the archive home page: the longest discussions (there are no
+    /// view counts in old captures), at most two per board, leaving out forum-game and spam
+    /// boards whose huge counting threads would otherwise fill the list.
+    fn popular_threads(&self, n: usize) -> Result<Vec<PopularThread>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.title, t.forum_id, t.total_pages, COUNT(p.id), COUNT(DISTINCT p.page)
+               FROM threads t JOIN posts p ON p.thread_id = t.id
+              GROUP BY t.id
+             HAVING MIN(p.page) = 1
+              ORDER BY t.total_pages DESC, COUNT(p.id) DESC, t.id
+              LIMIT 3000",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<i64>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?, r.get::<_, i64>(5)?))
+        })?;
+        let mut per_board: HashMap<Option<i64>, usize> = HashMap::new();
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, title, forum_id, total_pages, posts, pages_kept) = row?;
+            if posts < 10 {
+                break;
+            }
+            let chain: Vec<&ForumRow> = std::iter::successors(forum_id.and_then(|f| self.forums.get(&f)), |f| {
+                f.parent_id.and_then(|p| self.forums.get(&p))
+            })
+            .collect();
+            if chain.iter().any(|f| is_game_board(&f.title)) || is_game_or_nsfw_thread(&title) {
+                continue;
+            }
+            let seen = per_board.entry(forum_id).or_default();
+            if *seen >= 2 {
+                continue;
+            }
+            *seen += 1;
+            let size = if pages_kept >= total_pages {
+                format!("{} replies", group_digits(posts - 1))
+            } else {
+                format!("{} pages", group_digits(total_pages))
+            };
+            out.push(PopularThread {
+                title,
+                href: local_href(&self.opts.base, "threads", id, 1),
+                board: chain.first().map(|f| f.title.clone()).unwrap_or_default(),
+                size,
+            });
+            if out.len() == n {
+                break;
+            }
+        }
+        // A short list says little; tiny archives simply show their boards.
+        if out.len() < 3 {
+            out.clear();
+        }
+        Ok(out)
     }
 
     fn build_forums(&mut self) -> Result<()> {
