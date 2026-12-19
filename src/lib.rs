@@ -2,6 +2,7 @@
 
 pub mod embeds;
 pub mod model;
+pub mod pack;
 pub mod parse;
 pub mod removals;
 pub mod sanitize;
