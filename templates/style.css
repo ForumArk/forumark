@@ -64,6 +64,14 @@ main { padding-bottom: 2rem; }
 .post-meta { padding: .5rem 1rem; border-bottom: 1px solid var(--line); }
 .post-body { padding: 1rem; overflow-wrap: anywhere; }
 .post-body img { max-width: 100%; height: auto; }
+/* While a Wayback image is on its way (often 5-20 s): a labelled box instead of a blank gap.
+   Only with JavaScript on, because the script removes the box once the image has loaded. */
+.img-js .post-body img:not(.img-ok) { min-width: min(17rem, 100%); min-height: 2.6rem; border-radius: 4px;
+  background: var(--panel-2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='260' height='20'%3E%3Ctext x='130' y='14' font-family='system-ui,sans-serif' font-size='12' fill='%23888' text-anchor='middle'%3ELoading image from the Wayback Machine%E2%80%A6%3C/text%3E%3C/svg%3E") center no-repeat;
+  outline: 1px dashed var(--line); outline-offset: -1px; }
+.post-body .img-missing { display: inline-block; padding: .3rem .6rem; font-size: .85em; color: var(--muted);
+  border: 1px dashed var(--line); border-radius: 4px; text-decoration: none; }
+.post-body .img-missing:hover { color: var(--accent); }
 .post-body blockquote, .post-body .bbCodeBlock { margin: .75rem 0; padding: .6rem .9rem; background: var(--panel-2); border-left: 3px solid var(--accent); border-radius: 0 var(--radius) var(--radius) 0; }
 .post-body pre, .post-body code { font-family: ui-monospace, Consolas, monospace; font-size: .9em; }
 .post-body pre { overflow-x: auto; padding: .75rem; background: var(--panel-2); border-radius: var(--radius); }
