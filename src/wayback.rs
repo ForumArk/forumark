@@ -209,6 +209,9 @@ pub fn capture_key(url: &str) -> Option<String> {
     if let Some(key) = vanilla_capture_key(raw) {
         return key;
     }
+    if let Some(key) = discourse_capture_key(raw) {
+        return key;
+    }
     if let Some(key) = vb_capture_key(raw) {
         return key;
     }
@@ -261,6 +264,24 @@ fn vanilla_capture_key(raw: &str) -> Option<Option<String>> {
         VanillaLink::Comment { id } => format!("/posts/{id}"),
         VanillaLink::Category { id, page } if page > 1 => format!("/forums/{id}/page-{page}"),
         VanillaLink::Category { id, .. } => format!("/forums/{id}"),
+    }))
+}
+
+/// Discourse keys: `/threads/<t>[/page-N]`, `/forums/<c>[/page-N]`, `/posts/<topic×100000+n>`.
+/// `None` if not a Discourse address; `Some(None)` for variants we skip (other sort orders, filters).
+fn discourse_capture_key(raw: &str) -> Option<Option<String>> {
+    use crate::urls::{DiscourseLink, discourse_link, discourse_post_id};
+    let link = discourse_link(raw)?;
+    let query = raw.split('#').next().unwrap_or("").split_once('?').map_or("", |(_, q)| q);
+    if !query.split('&').filter(|kv| !kv.is_empty()).all(|kv| kv.starts_with("page=") || kv.starts_with("utm_") || kv == "_escaped_fragment_=") {
+        return Some(None);
+    }
+    Some(Some(match link {
+        DiscourseLink::Topic { id, page } if page > 1 => format!("/threads/{id}/page-{page}"),
+        DiscourseLink::Topic { id, .. } => format!("/threads/{id}"),
+        DiscourseLink::Post { topic, number } => format!("/posts/{}", discourse_post_id(topic, number)),
+        DiscourseLink::Category { id, page } if page > 1 => format!("/forums/{id}/page-{page}"),
+        DiscourseLink::Category { id, .. } => format!("/forums/{id}"),
     }))
 }
 
@@ -467,16 +488,18 @@ pub fn default_prefixes(host: &str, software: Software) -> Vec<String> {
         format!("{host}/?showforum="),
     ];
     let vanilla = [format!("{host}/discussion/"), format!("{host}/categories/")];
+    let discourse = [format!("{host}/t/"), format!("{host}/c/")];
     // vBSEO forums (addresses like /10-board/12-title.html) need --prefix with the board folders.
     let vbulletin = [format!("{host}/showthread.php"), format!("{host}/forumdisplay.php"), format!("{host}/threads/"), format!("{host}/forums/")];
     match software {
         Software::Vanilla => vanilla.to_vec(),
         Software::Vbulletin => vbulletin.to_vec(),
+        Software::Discourse => discourse.to_vec(),
         Software::Xenforo => xenforo.to_vec(),
         Software::Phpbb => phpbb.to_vec(),
         Software::Smf => smf.to_vec(),
         Software::Ipb => ipb.to_vec(),
-        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).chain(vanilla).chain(vbulletin).collect(),
+        Software::Auto => xenforo.into_iter().chain(phpbb).chain(smf).chain(ipb).chain(vanilla).chain(vbulletin).chain(discourse).collect(),
     }
 }
 

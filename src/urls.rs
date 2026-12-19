@@ -860,6 +860,67 @@ pub fn vb_page1_path(url: &str) -> String {
     if path.ends_with('/') { format!("{joined}/") } else { joined }
 }
 
+/// A link to a Discourse page: topics `/t/slug/123[/45][?page=2]` (45 = post number in the
+/// topic), categories `/c/parent/child/10[?page=1]` (category pages count from 0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscourseLink {
+    Topic { id: i64, page: u32 },
+    Post { topic: i64, number: i64 },
+    Category { id: i64, page: u32 },
+}
+
+/// Discourse posts have no global number in the pages the Wayback Machine keeps, only their
+/// position in the topic, so a post's id is `topic × 100 000 + position`.
+pub const DISCOURSE_POST_BASE: i64 = 100_000;
+
+pub fn discourse_post_id(topic: i64, number: i64) -> i64 {
+    topic * DISCOURSE_POST_BASE + number
+}
+
+/// Recognise a Discourse topic, post or category link.
+pub fn discourse_link(url: &str) -> Option<DiscourseLink> {
+    let url = strip_wayback(url.trim()).replace("&amp;", "&");
+    let url = url.split('#').next().unwrap_or("");
+    let rel = match url.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("/", |i| &rest[i..]),
+        None => url,
+    };
+    let (path, query) = rel.split_once('?').unwrap_or((rel, ""));
+    let page_param = query.split('&').find_map(|kv| kv.strip_prefix("page=")).and_then(|v| v.parse::<u32>().ok());
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let num = |s: &str| !s.is_empty() && s.len() < 12 && s.chars().all(|c| c.is_ascii_digit());
+    if segs.last().is_some_and(|s| s.ends_with(".json") || s.ends_with(".rss") || s.ends_with(".md")) || segs.contains(&"print") {
+        return None;
+    }
+    if let Some(i) = segs.iter().position(|s| *s == "t") {
+        let rest = &segs[i + 1..];
+        let (id, post) = match rest {
+            [id] if num(id) => (id, None),
+            [slug, id] if num(id) && !num(slug) => (id, None),
+            [id, n] if num(id) && num(n) => (id, Some(n)),
+            [_slug, id, n] if num(id) && num(n) => (id, Some(n)),
+            _ => return None,
+        };
+        let id: i64 = id.parse().ok()?;
+        if let Some(n) = post.and_then(|n| n.parse::<i64>().ok()).filter(|&n| n > 1) {
+            return Some(DiscourseLink::Post { topic: id, number: n });
+        }
+        return Some(DiscourseLink::Topic { id, page: page_param.unwrap_or(1).max(1) });
+    }
+    if let Some(i) = segs.iter().position(|s| *s == "c") {
+        // /c/slug/7, /c/parent/child/10, /c/slug/7/l/latest, /c/7
+        let id = segs[i + 1..].iter().take_while(|s| **s != "l" && **s != "none").filter(|s| num(s)).last()?;
+        let after_l = segs[i + 1..].iter().position(|s| *s == "l");
+        if let Some(l) = after_l {
+            if !matches!(segs.get(i + 2 + l), Some(&"latest") | None) {
+                return None; // top, new, unread, ... views of the same topics
+            }
+        }
+        return Some(DiscourseLink::Category { id: id.parse().ok()?, page: page_param.map_or(1, |p| p + 1) });
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1046,5 +1107,24 @@ mod tests {
         assert_eq!(vb_page1_path("http://f.example/showthread.php?12-A-title/page4"), "/showthread.php?12-A-title");
         assert_eq!(vb_page1_path("https://f.example/10-board/9512-some-title-3.html"), "/10-board/9512-some-title.html");
         assert_eq!(vb_page1_path("http://forums.macnn.com/65/mac-desktops/455431/how-hot/page-2/"), "/65/mac-desktops/455431/how-hot/");
+    }
+
+    #[test]
+    fn discourse_links() {
+        use DiscourseLink::*;
+        assert_eq!(discourse_link("https://forums.mst3k.com/t/13-new-episodes/18119"), Some(Topic { id: 18119, page: 1 }));
+        assert_eq!(discourse_link("https://forum.enlisted.net/t/0-4-0-133/83892?page=2"), Some(Topic { id: 83892, page: 2 }));
+        assert_eq!(discourse_link("https://forums.mst3k.com/t/1202-atlantic-rim-2013/24163/26"), Some(Post { topic: 24163, number: 26 }));
+        assert_eq!(discourse_link("https://forums.mst3k.com/t/1202-atlantic-rim-2013/24163/1"), Some(Topic { id: 24163, page: 1 }));
+        assert_eq!(discourse_link("https://f.example/t/24163"), Some(Topic { id: 24163, page: 1 }));
+        assert_eq!(discourse_link("https://f.example/forum/t/x/5"), Some(Topic { id: 5, page: 1 }));
+        assert_eq!(discourse_link("https://forums.ageofempires.com/t/x/229082/1.md"), None);
+        assert_eq!(discourse_link("https://f.example/t/x/5.json"), None);
+        assert_eq!(discourse_link("https://forums.mst3k.com/c/artsy-craftsy/7"), Some(Category { id: 7, page: 1 }));
+        assert_eq!(discourse_link("https://forums.mst3k.com/c/artsy-craftsy/7?page=1"), Some(Category { id: 7, page: 2 }));
+        assert_eq!(discourse_link("https://forum.enlisted.net/c/english-speaking-section/bug-reports/10"), Some(Category { id: 10, page: 1 }));
+        assert_eq!(discourse_link("https://f.example/c/x/10/l/latest"), Some(Category { id: 10, page: 1 }));
+        assert_eq!(discourse_link("https://f.example/c/x/10/l/top"), None);
+        assert_eq!(discourse_link("https://f.example/u/someone"), None);
     }
 }

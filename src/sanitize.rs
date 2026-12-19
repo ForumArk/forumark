@@ -15,7 +15,7 @@ use crate::tidy::{smilies_to_emoji, staff_notes};
 
 use crate::urls::{
     IpbLink, PhpbbLink, SmfLink, VanillaLink, id_after, ipb_entry, ipb_link, normalize_path, page_number,
-    phpbb_link, smf_link, strip_wayback, vanilla_leaving_target, vanilla_link, VbLink, vb_link,
+    phpbb_link, smf_link, strip_wayback, vanilla_leaving_target, vanilla_link, VbLink, vb_link, DiscourseLink, discourse_link, discourse_post_id,
 };
 
 /// Archive href for a route/id/page, e.g. `/rm/threads/4242/page-2/`.
@@ -235,6 +235,10 @@ impl LinkContext {
         if thread_url.contains("/discussion/") {
             return format!("{}/p{page}", thread_url.trim_end_matches('/'));
         }
+        // Discourse: /t/slug/12 → ?page=2
+        if thread_url.contains("/t/") && matches!(discourse_link(thread_url), Some(DiscourseLink::Topic { .. })) {
+            return format!("{thread_url}?page={page}");
+        }
         // vBulletin: showthread.php?t=12 → &page=2; showthread.php/12-title or ?12-title → /page2;
         // vBSEO /10-board/12-title.html → -2.html, /65/board/12/title/ → page-2/
         if thread_url.contains("showthread.php?t=") || thread_url.contains("showthread.php?threadid=") {
@@ -316,6 +320,19 @@ impl LinkContext {
                 }
                 if let Some(link) = vanilla_link(&absolute) {
                     if let Some(local) = self.local_vanilla(link) {
+                        return local;
+                    }
+                    return self.wayback(&absolute, false);
+                }
+                if let Some(link) = discourse_link(&absolute) {
+                    let local = match link {
+                        DiscourseLink::Topic { id, page } => self.local_vanilla(VanillaLink::Discussion { id, page }),
+                        DiscourseLink::Post { topic, number } => self
+                            .local_vanilla(VanillaLink::Comment { id: discourse_post_id(topic, number) })
+                            .or_else(|| self.local_vanilla(VanillaLink::Discussion { id: topic, page: 1 })),
+                        DiscourseLink::Category { id, page } => self.local_vanilla(VanillaLink::Category { id, page }),
+                    };
+                    if let Some(local) = local {
                         return local;
                     }
                     return self.wayback(&absolute, false);

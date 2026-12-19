@@ -1,5 +1,6 @@
 //! Forum-software parsers. Each turns one HTML page into the normalized model.
 
+pub mod discourse;
 pub mod ipb;
 pub mod phpbb;
 pub mod smf;
@@ -28,6 +29,8 @@ pub enum Software {
     Vanilla,
     /// vBulletin 3.x and 4.x (also vBSEO addresses).
     Vbulletin,
+    /// Discourse (from its plain crawler pages).
+    Discourse,
 }
 
 /// Parse a page with the given (or detected) parser.
@@ -39,6 +42,7 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
         Software::Ipb => ipb::parse(html, url),
         Software::Vanilla => vanilla::parse(html, url),
         Software::Vbulletin => vbulletin::parse(html, url),
+        Software::Discourse => discourse::parse(html, url),
         Software::Auto => {
             let doc = Html::parse_document(html);
             // Structural XenForo markers first, then phpBB, then the looser XenForo check
@@ -49,6 +53,8 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
                 ipb::parse(html, url)
             } else if vanilla::detect(&doc) {
                 vanilla::parse(html, url)
+            } else if discourse::detect(&doc) {
+                discourse::parse(html, url)
             } else if vbulletin::detect(&doc) {
                 vbulletin::parse(html, url)
             } else if phpbb::detect(&doc) {
