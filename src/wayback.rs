@@ -118,6 +118,80 @@ fn cdx_list_url(prefix: &str, batch: u32, resume: Option<&str>, until: Option<&s
     Ok(url)
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for c in s.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\n' | b'\r' => continue,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// A CDX resume key is "<urlkey> <timestamp>", zlib-compressed and base64-encoded. When the
+/// urlkey is a junk address with a very long path, return a key just past every address that
+/// shares its short start (path segments up to ~80 characters, then "~", which sorts after
+/// letters, digits and "/"), so listing carries on with the next real page.
+pub fn skip_resume_key(key: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let raw = b64_decode(key)?;
+    let mut text = String::new();
+    flate2::read::ZlibDecoder::new(&raw[..]).read_to_string(&mut text).ok()?;
+    let urlkey = text.rsplit_once(' ').map(|(u, _)| u).unwrap_or(&text);
+    let (host, path) = urlkey.split_once(")/")?;
+    let mut kept = String::new();
+    for seg in path.split('/') {
+        if !kept.is_empty() && kept.len() + seg.len() > 80 {
+            break;
+        }
+        if !kept.is_empty() {
+            kept.push('/');
+        }
+        kept.push_str(seg);
+        if kept.len() > 80 {
+            break;
+        }
+    }
+    if kept.len() >= path.len() {
+        return None; // nothing long to skip
+    }
+    let skip = format!("{host})/{kept}~ 00000000000000");
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(skip.as_bytes()).ok()?;
+    Some(b64_encode(&enc.finish().ok()?))
+}
+
 /// Key a captured URL by the page it shows, so slug changes, http/https,
 /// `index.php?` style and tracking parameters all collapse into one entry.
 /// Returns `None` for URLs that are not plain thread or forum pages.
@@ -393,6 +467,17 @@ pub fn list(
         loop {
             let url = cdx_list_url(prefix, batch, resume.as_deref(), until)?;
             let (status, body) = get_with_retry(&http, url.as_str(), 8)?;
+            if status == 400 {
+                // A junk address with an endless path (a crawler trap) makes the resume key
+                // so long that CDX refuses it: continue just past that address instead.
+                if let Some(skip) = resume.as_deref().and_then(skip_resume_key) {
+                    if Some(skip.as_str()) != resume.as_deref() {
+                        eprintln!("{prefix}: CDX refused the resume key (junk address); skipping past it");
+                        resume = Some(skip);
+                        continue;
+                    }
+                }
+            }
             if status != 200 {
                 bail!("CDX returned HTTP {status} for {prefix}");
             }
@@ -910,5 +995,25 @@ mod tests {
         assert_eq!(capture_key("https://f.com/index.php?action=printpage;topic=4.0"), None);
         assert_eq!(capture_key("https://f.com/index.php?topic=4.new"), None);
         assert_eq!(capture_key("https://f.com/index.php?threads/a.9/page-2").as_deref(), Some("/threads/9/page-2"));
+    }
+
+    #[test]
+    fn skips_junk_resume_keys() {
+        use std::io::{Read, Write};
+        let junk = format!("com,arcgames,forum)/startrekonline/discussion/1138754/{} 20250608204543", "tags,%20a%20direct%20link=/".repeat(300));
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(junk.as_bytes()).unwrap();
+        let key = super::b64_encode(&enc.finish().unwrap());
+        let skip = super::skip_resume_key(&key).unwrap();
+        let mut text = String::new();
+        flate2::read::ZlibDecoder::new(&super::b64_decode(&skip).unwrap()[..]).read_to_string(&mut text).unwrap();
+        // Skips the junk address family only (every repeat starts with the same short path).
+        assert_eq!(text, "com,arcgames,forum)/startrekonline/discussion/1138754/tags,%20a%20direct%20link=~ 00000000000000");
+        // The real key from Dec 19 decodes too (standard base64 with zlib header "eJ").
+        assert!(super::b64_decode("eJxLzs/VSSxKTk/MTS3WScsvKs3V1C8uSSwqKUrNzs/LycxL1U/JLE4uLS7OzM/TNzQ0tjA3NVUwQAEAXWUWIQ==").is_some());
+        // A normal key has nothing to skip.
+        let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(b"com,example)/threads/12 20200101000000").unwrap();
+        assert!(super::skip_resume_key(&super::b64_encode(&enc.finish().unwrap())).is_none());
     }
 }
