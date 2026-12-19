@@ -4,6 +4,7 @@ pub mod ipb;
 pub mod phpbb;
 pub mod smf;
 pub mod vanilla;
+pub mod vbulletin;
 pub mod xenforo;
 
 use anyhow::Result;
@@ -25,6 +26,8 @@ pub enum Software {
     Ipb,
     /// Vanilla Forums 2 (also the hosted Vanilla theme).
     Vanilla,
+    /// vBulletin 3.x and 4.x (also vBSEO addresses).
+    Vbulletin,
 }
 
 /// Parse a page with the given (or detected) parser.
@@ -35,6 +38,7 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
         Software::Smf => smf::parse(html, url),
         Software::Ipb => ipb::parse(html, url),
         Software::Vanilla => vanilla::parse(html, url),
+        Software::Vbulletin => vbulletin::parse(html, url),
         Software::Auto => {
             let doc = Html::parse_document(html);
             // Structural XenForo markers first, then phpBB, then the looser XenForo check
@@ -45,6 +49,8 @@ pub fn parse_page(html: &str, url: &str, software: Software) -> Result<Option<Pa
                 ipb::parse(html, url)
             } else if vanilla::detect(&doc) {
                 vanilla::parse(html, url)
+            } else if vbulletin::detect(&doc) {
+                vbulletin::parse(html, url)
             } else if phpbb::detect(&doc) {
                 phpbb::parse(html, url)
             } else if smf::detect(&doc) {

@@ -15,7 +15,7 @@ use crate::tidy::{smilies_to_emoji, staff_notes};
 
 use crate::urls::{
     IpbLink, PhpbbLink, SmfLink, VanillaLink, id_after, ipb_entry, ipb_link, normalize_path, page_number,
-    phpbb_link, smf_link, strip_wayback, vanilla_leaving_target, vanilla_link,
+    phpbb_link, smf_link, strip_wayback, vanilla_leaving_target, vanilla_link, VbLink, vb_link,
 };
 
 /// Archive href for a route/id/page, e.g. `/rm/threads/4242/page-2/`.
@@ -127,7 +127,9 @@ impl LinkContext {
         if rel.contains("://") || rel.starts_with('#') || rel.starts_with("mailto:") {
             return None;
         }
-        phpbb_link(rel)?;
+        if phpbb_link(rel).is_none() && vb_link(rel).is_none() {
+            return None;
+        }
         Some(self.original(&format!("{}{rel}", self.board_dir)))
     }
 
@@ -233,6 +235,20 @@ impl LinkContext {
         if thread_url.contains("/discussion/") {
             return format!("{}/p{page}", thread_url.trim_end_matches('/'));
         }
+        // vBulletin: showthread.php?t=12 → &page=2; showthread.php/12-title or ?12-title → /page2;
+        // vBSEO /10-board/12-title.html → -2.html, /65/board/12/title/ → page-2/
+        if thread_url.contains("showthread.php?t=") || thread_url.contains("showthread.php?threadid=") {
+            return format!("{thread_url}&page={page}");
+        }
+        if thread_url.contains("showthread.php") {
+            return format!("{}/page{page}", thread_url.trim_end_matches('/'));
+        }
+        if let Some(stem) = thread_url.strip_suffix(".html").filter(|_| vb_link(thread_url).is_some()) {
+            return format!("{stem}-{page}.html");
+        }
+        if thread_url.ends_with('/') && matches!(vb_link(thread_url), Some(VbLink::Thread { .. })) && !thread_url.contains("/threads/") {
+            return format!("{thread_url}page-{page}/");
+        }
         if thread_url.contains("viewtopic.php") {
             let per_page = self.known.as_deref().map_or(0, |k| k.per_page);
             return if per_page > 0 { format!("{thread_url}&start={}", (page - 1) * per_page) } else { thread_url.to_string() };
@@ -300,6 +316,19 @@ impl LinkContext {
                 }
                 if let Some(link) = vanilla_link(&absolute) {
                     if let Some(local) = self.local_vanilla(link) {
+                        return local;
+                    }
+                    return self.wayback(&absolute, false);
+                }
+                if let Some(link) = vb_link(&absolute) {
+                    // Same shapes as Vanilla: thread + page number, post, board; members as phpBB.
+                    let local = match link {
+                        VbLink::Thread { id, page } => self.local_vanilla(VanillaLink::Discussion { id, page }),
+                        VbLink::Post { id } => self.local_vanilla(VanillaLink::Comment { id }),
+                        VbLink::Forum { id, page } => self.local_vanilla(VanillaLink::Category { id, page }),
+                        VbLink::Member { id } => self.local_phpbb(PhpbbLink::Member { id }),
+                    };
+                    if let Some(local) = local {
                         return local;
                     }
                     return self.wayback(&absolute, false);
