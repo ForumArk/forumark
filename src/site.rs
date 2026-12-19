@@ -264,6 +264,9 @@ struct Pager {
     current: u32,
     total: u32,
     links: Vec<PagerLink>,
+    /// For "jump to page": page 1's address and the others' with `{n}` for the number.
+    first: String,
+    pattern: String,
 }
 
 fn pager(current: u32, total: u32, href: impl Fn(u32) -> String) -> Pager {
@@ -280,7 +283,9 @@ fn pager(current: u32, total: u32, href: impl Fn(u32) -> String) -> Pager {
         links.push(PagerLink { num: n, href: href(n), current: n == current, gap: false });
         last_shown = n;
     }
-    Pager { current, total, links }
+    // A number that can't occur in an id or path, swapped for the `{n}` placeholder.
+    let pattern = href(987_654_321).replace("987654321", "{n}");
+    Pager { current, total, links, first: href(1), pattern }
 }
 
 /// Human date from the stored RFC 3339 / naive timestamp.

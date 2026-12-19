@@ -1,3 +1,3 @@
 {% macro pager(p) %}{% if p.total > 1 %}
-<nav class="pager">{% for n in p.links %}{% if n.gap %}<span class="gap">…</span>{% elif n.current %}<span class="current">{{ n.num }}</span>{% else %}<a href="{{ n.href }}">{{ n.num }}</a>{% endif %}{% endfor %}</nav>
+<nav class="pager">{% for n in p.links %}{% if n.gap %}<span class="gap">…</span>{% elif n.current %}<span class="current">{{ n.num }}</span>{% else %}<a href="{{ n.href }}">{{ n.num }}</a>{% endif %}{% endfor %}{% if p.total > 6 %}<form class="pager-jump" hidden data-first="{{ p.first }}" data-pattern="{{ p.pattern }}" data-total="{{ p.total }}"><label>Page <input type="number" min="1" max="{{ p.total }}" inputmode="numeric" aria-label="Jump to page"></label> <button type="submit">Go</button></form>{% endif %}</nav>
 {% endif %}{% endmacro %}
