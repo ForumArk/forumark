@@ -162,3 +162,43 @@ fn removal_requests_are_applied() {
     let n: i64 = store.conn().query_row("SELECT COUNT(*) FROM posts", [], |r| r.get(0)).unwrap();
     assert_eq!(n, 4);
 }
+
+#[test]
+fn home_page_lists_popular_threads() {
+    let store = Store::open_in_memory().unwrap();
+    let c = store.conn();
+    c.execute_batch(
+        "INSERT INTO forums VALUES (1, 'Plugins', '/forums/plugins.1/', NULL, 'x');
+         INSERT INTO forums VALUES (2, 'Forum Games', '/forums/games.2/', NULL, 'x');
+         INSERT INTO forums VALUES (3, 'Help', '/forums/help.3/', NULL, 'x');",
+    )
+    .unwrap();
+    // (thread, board, total pages, archived posts, every page archived)
+    let threads = [(10, 1, 3, 60, true), (11, 1, 5, 40, false), (12, 1, 4, 30, true), (20, 2, 900, 500, false), (30, 3, 2, 25, true), (40, 3, 1, 5, true), (50, 3, 50, 80, false)];
+    for (id, forum, pages, posts, all_pages) in threads {
+        c.execute(
+            "INSERT INTO threads VALUES (?1, ?2, ?3, ?4, 'a', ?5, 'x')",
+            rusqlite::params![id, forum, if id == 50 { "The last post wins! Thread 50".into() } else { format!("Thread {id}") }, format!("/threads/t.{id}/"), pages],
+        )
+        .unwrap();
+        for i in 0..posts {
+            let page = if all_pages { 1 + i * pages / posts } else { 1 };
+            c.execute(
+                "INSERT INTO posts VALUES (?1, ?2, ?3, ?4, NULL, 'a', '2015-01-01T00:00:00', '<p>hi</p>', 'hi', 'x', 'u')",
+                rusqlite::params![id * 1000 + i, id, page, i],
+            )
+            .unwrap();
+        }
+    }
+    let out = tempfile::tempdir().unwrap();
+    build(&store, &options(out.path())).unwrap();
+    let home = std::fs::read_to_string(out.path().join("index.html")).unwrap();
+    let list = home.split_once("Popular threads").unwrap().1.split_once("</ol>").unwrap().0;
+    let order: Vec<&str> = list.match_indices("Thread ").map(|(i, _)| &list[i..i + 9]).collect();
+    // Longest first, at most two per board (10 is dropped), forum games left out (20),
+    // threads under 10 posts left out (40), forum games in other boards too (50).
+    assert_eq!(order, ["Thread 11", "Thread 12", "Thread 30"]);
+    assert!(list.contains("5 pages · Plugins")); // pages missing: show the length in pages
+    assert!(list.contains("29 replies · Plugins"));
+    assert!(list.contains(r#"href="/rm/threads/30/""#));
+}
