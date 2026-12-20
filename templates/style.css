@@ -89,6 +89,8 @@ main { padding-bottom: 2rem; }
    blockquote / code.bbc_code (2.x). */
 .post-body .quoteheader, .post-body .codeheader { font-size: .85em; color: var(--muted); margin-top: .75rem; }
 .post-body .codeheader a { display: none; }
+/* vB 2 era custom themes (Tekken Zaibatsu): quotes are div.inset. */
+.post-body div.inset,
 .post-body div.quote { margin: .2rem 0 .75rem; padding: .6rem .9rem; background: var(--panel-2); border-left: 3px solid var(--accent); }
 .post-body div.code, .post-body code.bbc_code, .post-body pre.bbc_code { display: block; margin: .2rem 0 .75rem; padding: .75rem; background: var(--panel-2); border-radius: var(--radius); font-family: ui-monospace, Consolas, monospace; font-size: .9em; overflow-x: auto; max-height: 30rem; white-space: nowrap; }
 .post-body td.code { padding: .6rem .9rem; background: var(--panel-2); font-family: ui-monospace, Consolas, monospace; font-size: .9em; overflow-x: auto; }

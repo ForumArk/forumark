@@ -1120,12 +1120,14 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
         )
         .unwrap_or(0);
 
-    // phpBB and SMF boards often live in a folder (`/forum/viewtopic.php`): take it from the threads.
+    // phpBB, SMF and vBulletin boards often live in a folder (`/forum/viewtopic.php`): take it from the threads.
     let board_dir: String = conn
         .query_row(
             "SELECT CASE WHEN instr(path, 'viewtopic.php') > 0 THEN substr(path, 1, instr(path, 'viewtopic.php') - 1)
+                         WHEN instr(path, 'showthread.php') > 0 THEN substr(path, 1, instr(path, 'showthread.php') - 1)
                          ELSE substr(path, 1, instr(path, 'index.php?topic=') - 1) END AS d FROM threads
-              WHERE path LIKE '%viewtopic.php%' OR path LIKE '%index.php?topic=%' GROUP BY d ORDER BY COUNT(*) DESC LIMIT 1",
+              WHERE path LIKE '%viewtopic.php%' OR path LIKE '%index.php?topic=%' OR path LIKE '%showthread.php%'
+              GROUP BY d ORDER BY COUNT(*) DESC LIMIT 1",
             [],
             |r| r.get(0),
         )

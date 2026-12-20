@@ -78,11 +78,12 @@ pub fn parse(html: &str, url: &str) -> Result<Option<Page>> {
     if matches!(link, Some(VbLink::Member { .. })) {
         return Ok(None);
     }
-    let has_posts = first(root, "[id^='post_message_']").is_some();
+    let has_posts = first(root, "[id^='post_message_']").is_some() || first(root, "div[id='postbit'] div.message").is_some();
     if has_posts && !matches!(link, Some(VbLink::Forum { .. })) {
         return Ok(parse_thread(root, &base, &page_url, link).map(Page::Thread));
     }
     if first(root, "a[id^='thread_title_']").is_some() || matches!(link, Some(VbLink::Forum { .. })) {
+        // (vB 2 era custom themes have no thread_title_ ids: their board pages are known by the address.)
         return Ok(parse_forum(root, &base, &page_url, link).map(Page::Forum));
     }
     Ok(None)
@@ -93,7 +94,7 @@ pub fn parse(html: &str, url: &str) -> Result<Option<Page>> {
 /// Breadcrumb links: vB 4 `#breadcrumb .navbit a`, vB 3 `.navbar a`.
 fn breadcrumbs(root: ElementRef, base: &str) -> Vec<Forum> {
     let mut out: Vec<Forum> = Vec::new();
-    for s in ["#breadcrumb .navbit a, .breadcrumb .navbit a", "span.navbar a, td.navbar a, div.navbar a"] {
+    for s in ["#breadcrumb .navbit a, .breadcrumb .navbit a", "span.navbar a, td.navbar a, div.navbar a", "#crumbs li a"] {
         for a in root.select(&sel(s)) {
             let Some((VbLink::Forum { id, .. }, abs)) = href_link(base, a) else { continue };
             let title = visible_text(a);
@@ -113,6 +114,8 @@ fn breadcrumbs(root: ElementRef, base: &str) -> Vec<Forum> {
 fn crumb_tail(root: ElementRef) -> Option<String> {
     first(root, "#breadcrumb .lastnavbit, .breadcrumb .lastnavbit")
         .or_else(|| root.select(&sel("td.navbar strong, span.navbar strong, div.navbar strong")).last())
+        // Custom theme (Tekken Zaibatsu): <div id="crumbs"><ul><li><a>…</a></li>…<li>Thread title</li>
+        .or_else(|| root.select(&sel("#crumbs li")).last().filter(|li| first(*li, "a").is_none()))
         .map(visible_text)
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty())
@@ -125,6 +128,16 @@ fn pagination(root: ElementRef) -> (u32, u32) {
         if let Some(p) = page_of(&t) {
             return p;
         }
+    }
+    // Custom themes: <span class="pagenav current">3</span> between numbered a.pagenav links.
+    if let Some(cur) = first(root, "span.pagenav.current").and_then(|e| visible_text(e).trim().parse::<u32>().ok()) {
+        let last = root
+            .select(&sel("a.pagenav"))
+            .filter_map(|a| visible_text(a).trim().parse::<u32>().ok())
+            .max()
+            .unwrap_or(cur)
+            .max(cur);
+        return (cur, last);
     }
     (1, 1)
 }
@@ -205,6 +218,9 @@ fn script_dir(base: &str) -> String {
 }
 
 fn parse_posts(root: ElementRef, base: &str) -> Vec<Post> {
+    if first(root, "[id^='post_message_']").is_none() {
+        return parse_postbits(root, base);
+    }
     let bodies: Vec<ElementRef> = root.select(&sel("[id^='post_message_']")).collect();
     let dates_raw: Vec<String> = bodies.iter().filter_map(|b| post_box(*b).map(|c| raw_date(c, *b))).flatten().collect();
     let day_first = dates_raw.iter().any(|d| numeric_day_first(d));
@@ -268,6 +284,58 @@ fn parse_posts(root: ElementRef, base: &str) -> Vec<Post> {
         });
     }
     posts
+}
+
+/// Custom vB 2 era theme (Tekken Zaibatsu): one `div#postbit` per post (the id repeats), with
+/// `.username` (name + `<a name="postN">`), `.postdate` ("Posted: Jan 7th, 2006 19:57"),
+/// `.message` and a "Profile" button linking `member.php?action=getinfo&userid=N`.
+fn parse_postbits(root: ElementRef, base: &str) -> Vec<Post> {
+    let mut posts = Vec::new();
+    for bit in root.select(&sel("div[id='postbit']")) {
+        let Some(msg) = first(bit, "div.message") else { continue };
+        let id = first(bit, ".username a[name^='post']")
+            .and_then(|a| a.value().attr("name")?.strip_prefix("post")?.parse::<i64>().ok())
+            .or_else(|| {
+                bit.select(&sel(".postdate a[href], .postdata a[href]"))
+                    .find_map(|a| match href_link(base, a) {
+                        Some((VbLink::Post { id }, _)) => Some(id),
+                        _ => None,
+                    })
+            });
+        let Some(id) = id else { continue };
+        if posts.iter().any(|p: &Post| p.id == id) {
+            continue;
+        }
+        let name = first(bit, ".username").map(visible_text).map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        let member = bit.select(&sel("a[href*='member.php']")).find_map(|a| match href_link(base, a) {
+            Some((VbLink::Member { id }, _)) => Some(id),
+            _ => None,
+        });
+        let author = match name {
+            Some(name) => User { id: member, name },
+            None => User { id: None, name: "Guest".into() },
+        };
+        let posted_at = first(bit, ".postdate").map(visible_text).and_then(|t| {
+            let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+            vb_date(t.trim_start_matches("Posted:").trim(), false)
+        });
+        // The member buttons (Profile / Search / PM ...) sit inside .message after the text.
+        let body_html = strip_postbit_buttons(&msg.inner_html());
+        let body_doc = Html::parse_fragment(&body_html);
+        let body_text = visible_text(body_doc.root_element());
+        posts.push(Post { id, author, posted_at, body_html, body_text, attachments: attachments(bit, base) });
+    }
+    posts
+}
+
+/// Cut the trailing member buttons (`<div class="btnmini …">`, IP link) off a post body.
+fn strip_postbit_buttons(html: &str) -> String {
+    let cut = ["<div class=\"btnmini", "<div class=\"signature", "<div class=\"sig"]
+        .iter()
+        .filter_map(|m| html.find(m))
+        .min()
+        .unwrap_or(html.len());
+    html[..cut].trim().to_string()
 }
 
 /// The post's box: `li#post_N` (vB 4), `table#postN` / `div#editN` (vB 3).
@@ -457,6 +525,29 @@ fn parse_forum(root: ElementRef, base: &str, page_url: &str, link: Option<VbLink
             None
         });
         threads.push(ThreadSummary { id: tid, title, path, author: author.filter(|n| !n.is_empty()) });
+    }
+    if threads.is_empty() {
+        // Custom vB 2 era theme: <td class="firstalt"><div><a href="showthread.php?threadid=N">Title</a>
+        // (page links have class "multi"); starter in the next <div class="small"><a member.php…>.
+        for cell in root.select(&sel("td.firstalt, td.secondalt, td.alt1, td.alt2")) {
+            let Some(a) = cell.select(&sel("div > a[href]")).find(|a| {
+                a.value().attr("class").is_none_or(|c| !c.contains("multi"))
+                    && matches!(href_link(base, *a), Some((VbLink::Thread { page: 1, .. }, _)))
+            }) else {
+                continue;
+            };
+            let Some((VbLink::Thread { id: tid, .. }, abs)) = href_link(base, a) else { continue };
+            let title = visible_text(a).trim().to_string();
+            if title.is_empty() || threads.iter().any(|t: &ThreadSummary| t.id == tid) {
+                continue;
+            }
+            let author = cell
+                .select(&sel("div.small a[href*='member.php']"))
+                .next()
+                .map(|e| visible_text(e).trim().to_string())
+                .filter(|n| !n.is_empty());
+            threads.push(ThreadSummary { id: tid, title, path: vb_page1_path(&abs), author });
+        }
     }
     Some(ForumPage { forum, parents, page, total_pages, threads })
 }

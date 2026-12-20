@@ -271,10 +271,16 @@ fn main() -> Result<()> {
             for file in &files {
                 let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
                 let html = forumark::urls::decode_html(&bytes, None);
-                let page_url = url.clone().unwrap_or_else(|| file.display().to_string());
-                let when = match &captured_at {
-                    Some(t) => t.clone(),
-                    None => file_mtime(file)?,
+                // HTTrack mirrors: original address + save time from its note, real link names.
+                let (html, mirrored_url, mirrored_at) = match forumark::urls::undo_httrack(&html) {
+                    Some((fixed, u, at)) => (fixed, Some(u), at),
+                    None => (html, None, None),
+                };
+                let page_url = url.clone().or(mirrored_url).unwrap_or_else(|| file.display().to_string());
+                let when = match (&captured_at, mirrored_at) {
+                    (Some(t), _) => t.clone(),
+                    (None, Some(t)) => t,
+                    (None, None) => file_mtime(file)?,
                 };
                 match parse_page(&html, &page_url, software)? {
                     Some(page) => {
