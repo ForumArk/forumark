@@ -54,7 +54,8 @@ pub fn detect(doc: &Html) -> bool {
 pub fn parse(html: &str, url: &str) -> Result<Option<Page>> {
     let url = strip_wayback(url);
     let Some(link) = ipb_link(url) else { return Ok(None) };
-    let doc = Html::parse_document(html);
+    let html = crate::tidy::ipb_legacy_markup(html);
+    let doc = Html::parse_document(&html);
     let root = doc.root_element();
     Ok(match link {
         IpbLink::Topic { .. } | IpbLink::Post { .. } => parse_topic(root, url, link).map(Page::Thread),
