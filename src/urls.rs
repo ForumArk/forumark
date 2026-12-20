@@ -827,7 +827,8 @@ pub fn vb_page1_path(url: &str) -> String {
         for kv in query.split('&') {
             if let Some((k, v)) = kv.split_once('=') {
                 if key.contains(&k.to_ascii_lowercase().as_str()) {
-                    return format!("{path}?{}={v}", key[0]);
+                    // Keep the forum's own parameter name (vB 2 era forums only knew `threadid`).
+                    return format!("{path}?{}={v}", k.to_ascii_lowercase());
                 }
             }
         }
@@ -919,6 +920,75 @@ pub fn discourse_link(url: &str) -> Option<DiscourseLink> {
         return Some(DiscourseLink::Category { id: id.parse().ok()?, page: page_param.map_or(1, |p| p + 1) });
     }
     None
+}
+
+/// A page saved by HTTrack: its original address (from the `<!-- Mirrored from host/path by
+/// HTTrack ... , Sat, 19 Dec 2020 22:24:10 GMT -->` note), the save time as `YYYYMMDDhhmmss`,
+/// and the HTML with HTTrack's local file names turned back into script addresses
+/// (`showthread0d84-2.html?threadid=5` → `showthread.php?threadid=5`), so links resolve
+/// like on the live forum. `None` for pages without the note.
+pub fn undo_httrack(html: &str) -> Option<(String, String, Option<String>)> {
+    let i = html.find("Mirrored from ")?;
+    let rest = &html[i + 14..];
+    let end = rest.find(" by HTTrack")?;
+    if end > 2000 {
+        return None;
+    }
+    let addr = rest[..end].trim().replace("&amp;", "&");
+    let url = if addr.contains("://") { addr } else { format!("http://{addr}") };
+    let captured = rest[end..].split("-->").next().and_then(|note| {
+        let date = note.rsplit_once(", ").map(|(_, d)| d.trim())?;
+        chrono::NaiveDateTime::parse_from_str(date.trim_end_matches(" GMT").trim(), "%a %d %b %Y %H:%M:%S")
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(date.trim_end_matches(" GMT").trim(), "%d %b %Y %H:%M:%S"))
+            .ok()
+            .map(|d| d.format("%Y%m%d%H%M%S").to_string())
+    });
+    Some((httrack_names_to_scripts(html), url, captured))
+}
+
+/// `showthread0d84.html?` / `forumdisplay2a01-3.html?` → `showthread.php?` (HTTrack names a
+/// saved query page after its script plus a 4-digit hex hash and an optional `-N`).
+fn httrack_names_to_scripts(html: &str) -> String {
+    const SCRIPTS: [&str; 10] = [
+        "showthread", "forumdisplay", "showpost", "printthread", "member", "viewtopic", "viewforum", "index", "topic", "forum",
+    ];
+    let b = html.as_bytes();
+    let mut out = String::with_capacity(html.len());
+    let mut last = 0;
+    let mut i = 0;
+    while i < b.len() {
+        let boundary = i == 0 || matches!(b[i - 1], b'"' | b'\'' | b'/' | b'=' | b' ');
+        if boundary {
+            if let Some(name) = SCRIPTS.iter().find(|n| html[i..].starts_with(**n)) {
+                let mut j = i + name.len();
+                let hex = j + 4 <= b.len() && b[j..j + 4].iter().all(|c| c.is_ascii_hexdigit());
+                if hex {
+                    j += 4;
+                    if j < b.len() && b[j] == b'-' {
+                        let k = j + 1;
+                        let mut m = k;
+                        while m < b.len() && b[m].is_ascii_digit() {
+                            m += 1;
+                        }
+                        if m > k {
+                            j = m;
+                        }
+                    }
+                    if html[j..].starts_with(".html?") {
+                        out.push_str(&html[last..i]);
+                        out.push_str(name);
+                        out.push_str(".php?");
+                        i = j + 6;
+                        last = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&html[last..]);
+    out
 }
 
 #[cfg(test)]
@@ -1126,5 +1196,17 @@ mod tests {
         assert_eq!(discourse_link("https://f.example/c/x/10/l/latest"), Some(Category { id: 10, page: 1 }));
         assert_eq!(discourse_link("https://f.example/c/x/10/l/top"), None);
         assert_eq!(discourse_link("https://f.example/u/someone"), None);
+    }
+
+    #[test]
+    fn httrack() {
+        let html = "<a href=\"showthread0d84-2.html?threadid=5&amp;pagenumber=2\">x</a> <a href=\"../forumdisplay2a01.html?forumid=9\">b</a> <a href=\"myshowthread0d84.html?x\">no</a>\n<!-- Mirrored from www.f.example/forums/showthread.php?threadid=5&amp;pagenumber=2 by HTTrack Website Copier/3.x [XR&CO'2014], Sat, 19 Dec 2020 22:24:10 GMT -->";
+        let (fixed, url, at) = undo_httrack(html).unwrap();
+        assert_eq!(url, "http://www.f.example/forums/showthread.php?threadid=5&pagenumber=2");
+        assert_eq!(at.as_deref(), Some("20201219222410"));
+        assert!(fixed.contains("\"showthread.php?threadid=5&amp;pagenumber=2\""));
+        assert!(fixed.contains("\"../forumdisplay.php?forumid=9\""));
+        assert!(fixed.contains("myshowthread0d84.html?x"));
+        assert!(undo_httrack("<p>plain</p>").is_none());
     }
 }
