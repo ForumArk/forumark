@@ -1257,6 +1257,16 @@ fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<usi
             anyhow::Ok(pages.len())
         })?;
     }
+    // Every part's pagefind.js: drop Pagefind's "shorter word" fallback hits.
+    for part in 0..files.chunks(chunk.max(1)).len() {
+        let js_path = out.join(bundle_dir(part)).join("pagefind.js");
+        if let Ok(js) = fs::read_to_string(&js_path) {
+            match only_real_matches(&js) {
+                Some(fixed) => fs::write(&js_path, fixed)?,
+                None => eprintln!("warning: {} not patched (Pagefind changed?): nonsense searches show results", js_path.display()),
+            }
+        }
+    }
     // The search page loads the UI from the first part only.
     let ui = out.join("pagefind").join("pagefind-ui.js");
     if ui.exists() {
@@ -1267,6 +1277,24 @@ fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<usi
         }
     }
     Ok(total)
+}
+
+/// When no indexed word starts with a search term, Pagefind 1.6 searches for the longest
+/// indexed word the term *starts with* instead ("yanfly" -> "ya", "zzzqqq" -> "zzz"), so
+/// nonsense finds unrelated pages. This wraps `search`/`debouncedSearch` in pagefind.js:
+/// if, in the best result, a term (3+ letters) only matched a word much shorter than itself
+/// (under 60% of it), the search counts as "no results". Returns None if the code isn't found.
+fn only_real_matches(js: &str) -> Option<String> {
+    const OLD_S: &str = r#"var search=async(term,options2)=>{init_pagefind();return await pagefind.search(term,options2);};"#;
+    const OLD_D: &str = r#"var debouncedSearch=async(term,options2,debounceTimeoutMs=300)=>{init_pagefind();return await pagefind.debouncedSearch(term,options2,debounceTimeoutMs);};"#;
+    const HELPER: &str = r#"var __faNorm=(w)=>String(w||'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');var __faOnlyReal=async(term,r)=>{if(!r||!r.results||!r.results.length)return r;const terms=String(term||'').split(/\s+/).map(__faNorm).filter(t=>t.length>=3);if(!terms.length)return r;let d;try{d=await r.results[0].data();}catch(e){return r;}const words=String(d.content||'').split(/\s+/);const hit=(d.locations||[]).map(i=>__faNorm(words[i]));const real=(t)=>{const p=t.slice(0,Math.max(3,Math.ceil(t.length*0.6)));return hit.some(w=>w.startsWith(p)||(w.length>=p.length&&t.startsWith(w)));};if(terms.every(real))return r;return{...r,results:[],unfilteredResultCount:0};};"#;
+    const NEW_S: &str = r#"var search=async(term,options2)=>{init_pagefind();return await __faOnlyReal(term,await pagefind.search(term,options2));};"#;
+    const NEW_D: &str = r#"var debouncedSearch=async(term,options2,debounceTimeoutMs=300)=>{init_pagefind();return await __faOnlyReal(term,await pagefind.debouncedSearch(term,options2,debounceTimeoutMs));};"#;
+    if js.contains("__faOnlyReal") {
+        return Some(js.to_string());
+    }
+    (js.matches(OLD_S).count() == 1 && js.matches(OLD_D).count() == 1)
+        .then(|| js.replacen(OLD_S, &format!("{HELPER}{NEW_S}"), 1).replacen(OLD_D, NEW_D, 1))
 }
 
 /// Pagefind's search box joins the extra index parts one after another, each waiting for
@@ -1297,6 +1325,10 @@ mod tests {
         assert_eq!(build_search_index(&dir, &files, 1).unwrap(), 2);
         let js = fs::read_to_string(dir.join("pagefind/pagefind-ui.js")).unwrap();
         assert!(js.contains("await Promise.all(f.map(L=>"), "the Pagefind UI patch no longer applies");
+        for b in ["pagefind", "pagefind-1"] {
+            let pf = fs::read_to_string(dir.join(b).join("pagefind.js")).unwrap();
+            assert!(pf.contains("__faOnlyReal(term,await pagefind.search("), "the pagefind.js patch no longer applies ({b})");
+        }
         assert!(dir.join("pagefind-1").is_dir());
         fs::remove_dir_all(&dir).unwrap();
     }
