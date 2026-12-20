@@ -10,7 +10,7 @@ use std::borrow::Cow;
 
 /// Replace sprite smilies with emoji. Smilies with a real image URL are left alone.
 pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
-    if !html.contains("smilie") && !html.contains("/smiles/") && !html.contains("smiley") && !html.contains("Smileys/")
+    if !html.contains("smilie") && !html.contains("Smilie") && !html.contains("/smiles/") && !html.contains("smiley") && !html.contains("Smileys/")
         && !html.contains("style_emoticons/") && !html.contains("bbc_emoticon")
     {
         return Cow::Borrowed(html);
@@ -21,7 +21,10 @@ pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
         let Some(end) = html[i..].find('>').map(|e| i + e + 1) else { break };
         let tag = &html[i..end];
         out.push_str(&html[pos..i]);
-        if tag.contains("class=\"smilie") && tag.contains("src=\"data:") {
+        let sprite = (tag.contains("class=\"smilie") && tag.contains("src=\"data:"))
+            // XenForo 1 editor smilies: a blank `clear.png` relative to the forum, plus CSS.
+            || (tag.contains("mceSmilie") && tag.contains("clear.png"));
+        if sprite {
             let code = attr(tag, "data-shortname").or_else(|| attr(tag, "alt")).unwrap_or_default();
             let code = unescape(&code);
             match emoji_for(&code) {
@@ -196,6 +199,58 @@ const STAFF_TAGS: [(&str, &str); 5] = [
     ("dpost", "Double-post notice:"),
 ];
 
+/// Literal `[IMG]url[/IMG]` left in a post (the forum didn't turn it into a picture, often
+/// because the poster mistyped something) becomes a real image; the link rewriter then
+/// points it at the Wayback copy like every other image.
+pub fn bbcode_images(html: &str) -> Cow<'_, str> {
+    let lower = html.to_ascii_lowercase();
+    if !lower.contains("[img]") {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0;
+    while let Some(i) = lower[pos..].find("[img]").map(|i| pos + i) {
+        let start = i + 5;
+        let Some(end) = lower[start..].find("[/img]").map(|e| start + e) else { break };
+        let url = html[start..end].trim();
+        let ok = (url.starts_with("http://") || url.starts_with("https://"))
+            && !url.contains(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | '[' | ']'));
+        out.push_str(&html[pos..i]);
+        if ok {
+            out.push_str(&format!(r#"<img src="{url}" alt="Image">"#));
+        } else {
+            out.push_str(&html[i..end + 6]);
+        }
+        pos = end + 6;
+    }
+    out.push_str(&html[pos..]);
+    Cow::Owned(out)
+}
+
+/// XenForo's "Click to expand..." quote toggle does nothing in the archive (and showed up in
+/// search snippets): drop it.
+pub fn drop_expand_links(html: &str) -> Cow<'_, str> {
+    const OPEN: &str = "<div class=\"bbCodeBlock-expandLink";
+    if !html.contains(OPEN) {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut pos = 0;
+    while let Some(i) = html[pos..].find(OPEN).map(|i| pos + i) {
+        out.push_str(&html[pos..i]);
+        // The toggle is one div holding one link: skip to its closing </div>.
+        match html[i..].find("</div>") {
+            Some(e) if !html[i + OPEN.len()..i + e].contains("<div") => pos = i + e + 6,
+            _ => {
+                out.push_str(OPEN);
+                pos = i + OPEN.len();
+            }
+        }
+    }
+    out.push_str(&html[pos..]);
+    Cow::Owned(out)
+}
+
 /// Turn `[move]X[/move]`-style staff tags into labelled notes.
 pub fn staff_notes(html: &str) -> Cow<'_, str> {
     if !html.contains("[/") {
@@ -307,6 +362,18 @@ mod tests {
         assert!(smilies_to_emoji(smf).contains("😃"));
         let other = r#"<img src="https://i.imgur.com/smiles/x.png"> <img class="smilie" alt=":x:" src="/data/attachments/smilies/x.png">"#;
         assert!(smilies_to_emoji(other).contains("<img"));
+    }
+
+    #[test]
+    fn xenforo1_editor_smilies_and_bbcode_images() {
+        let h = r#"wow <img alt=":eek:" class="mceSmilieSprite mceSmilie9" src="styles/default/xenforo/clear.png" title="Eek!    :eek:"> ok"#;
+        let out = smilies_to_emoji(h);
+        assert!(!out.contains("clear.png"), "{out}");
+        let b = bbcode_images("First: [IMG]http://i60.tinypic.com/xq0l4.png[/IMG] and [img]javascript:x[/img] [IMG]http://a b[/IMG]");
+        assert!(b.contains(r#"<img src="http://i60.tinypic.com/xq0l4.png" alt="Image">"#), "{b}");
+        assert!(b.contains("[img]javascript:x[/img]") && b.contains("[IMG]http://a b[/IMG]"), "{b}");
+        let q = r#"<blockquote><div class="bbCodeBlock-content">x</div><div class="bbCodeBlock-expandLink js-expandLink"><a rel="nofollow">Click to expand...</a></div></blockquote>"#;
+        assert_eq!(drop_expand_links(q), r#"<blockquote><div class="bbCodeBlock-content">x</div></blockquote>"#);
     }
 
     #[test]

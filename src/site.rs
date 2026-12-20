@@ -56,6 +56,8 @@ pub struct BuildOptions {
     pub removal_url: Option<String>,
     pub privacy_url: Option<String>,
     pub about_url: Option<String>,
+    /// Home page of the whole site (header + footer link back to it).
+    pub home_url: Option<String>,
     /// "About this forum" text (an HTML fragment: history, closure, where people went).
     /// When set, the archive gets an `about/` page with this text plus its own numbers.
     pub about_page: Option<String>,
@@ -237,6 +239,7 @@ struct Site<'a> {
     removal_url: Option<&'a str>,
     privacy_url: Option<&'a str>,
     about_url: Option<&'a str>,
+    home_url: Option<&'a str>,
     has_about_page: bool,
     project_url: &'static str,
     see_also_name: Option<&'a str>,
@@ -472,6 +475,7 @@ impl<'a> Builder<'a> {
             removal_url: self.opts.removal_url.as_deref(),
             privacy_url: self.opts.privacy_url.as_deref(),
             about_url: self.opts.about_url.as_deref(),
+            home_url: self.opts.home_url.as_deref(),
             has_about_page: self.opts.about_page.is_some(),
             project_url: crate::PROJECT_URL,
             see_also_name: self.opts.see_also.as_ref().map(|s| s.0.as_str()),

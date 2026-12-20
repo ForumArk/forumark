@@ -27,7 +27,7 @@
 </section>
 {% endfor %}
 {{ m.pager(pager) }}
-<p class="source" data-pagefind-ignore>Original thread: <a href="{{ thread.original }}" rel="nofollow">{{ thread.original }}</a></p>
+<p class="source" data-pagefind-ignore>Original thread: {{ thread.original }} (<a href="https://web.archive.org/web/2/{{ thread.original }}" rel="nofollow">Wayback Machine copy</a>)</p>
 </article>
 <script>
 // Images come from the Wayback Machine and often take 5-20 s. Until one arrives it shows a
