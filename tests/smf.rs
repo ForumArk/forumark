@@ -74,3 +74,16 @@ fn login_pages_are_skipped() {
     assert!(parse_page(html, "https://f.example/index.php?board=1.0", Software::Auto).unwrap().is_none());
     assert!(parse_page(html, "https://f.example/index.php?topic=5.0", Software::Auto).unwrap().is_none());
 }
+
+#[test]
+fn smf1_theme_with_date_in_subject_cell() {
+    // RMXP.org's theme puts the post date where SMF normally shows "Topic: ...": take the title
+    // from the breadcrumb instead.
+    let html = fixture("smf1_topic.html").replace(
+        "Topic: Battle sounds pack &nbsp;(Read 812 times)",
+        r#"<div class="smalltext">December 13, 2006, 10:34:20 pm</div>"#,
+    );
+    let url = "http://old.example.net:80/index.php/topic,321.15.html";
+    let Page::Thread(t) = parse_page(&html, url, Software::Smf).unwrap().unwrap() else { panic!("expected thread") };
+    assert_eq!(t.title, "Battle sounds pack");
+}

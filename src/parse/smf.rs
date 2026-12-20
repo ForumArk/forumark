@@ -118,16 +118,21 @@ fn parse_topic(root: ElementRef, url: &str, dir: &str) -> Option<ThreadPage> {
     }
     let thread_id = thread_id?;
 
-    let title = first(root, "#top_subject")
-        .map(text_of)
-        .map(|t| clean_title(&t))
-        .filter(|t| !t.is_empty())
-        .or_else(|| {
-            crumb_links(root).into_iter().rev().find_map(|a| match href_link(a) {
-                Some(SmfLink::Topic { id, .. }) if id == thread_id => Some(text_of(a)),
-                _ => None,
-            })
+    // #top_subject normally holds "Topic: Title (Read N times)", but some themes (RMXP.org) put
+    // the post date there: only trust it when it looks like a title, else use the breadcrumb.
+    let subject = first(root, "#top_subject").map(text_of);
+    let subject_is_title = subject.as_deref().is_some_and(|t| t.contains("Topic") || t.contains("(Read "));
+    let from_crumb = || {
+        crumb_links(root).into_iter().rev().find_map(|a| match href_link(a) {
+            Some(SmfLink::Topic { id, .. }) if id == thread_id => Some(text_of(a)),
+            _ => None,
         })
+    };
+    let title = if subject_is_title { subject.as_deref().map(clean_title) } else { None }
+        .filter(|t| !t.is_empty())
+        .or_else(from_crumb)
+        .or_else(|| first(root, "title").map(text_of).filter(|t| !t.is_empty()))
+        .or_else(|| subject.as_deref().map(clean_title).filter(|t| !t.is_empty()))
         .unwrap_or_default();
 
     let (page, total_pages) = pagination(root, form_start);
@@ -215,6 +220,8 @@ fn parse_posts(root: ElementRef) -> Vec<Post> {
         let author = container
             .select(&sel("a[href*='action=profile']"))
             .filter(|a| !in_body(a))
+            // RMXP.org's theme has a hidden profile pop-up ("View X's public profile.") before the name.
+            .filter(|a| !a.value().attr("class").is_some_and(|c| c.contains("subPro")))
             .find_map(|a| match href_link(a) {
                 Some(SmfLink::Member { id }) => {
                     let name = text_of(a);
@@ -292,7 +299,7 @@ fn attachments(container: ElementRef) -> Vec<Attachment> {
 
 /// Breadcrumb links: SMF 2.1 `.navigate_section`, 2.0 `#linktree`, 1.x `div.nav`.
 fn crumb_links(root: ElementRef) -> Vec<ElementRef> {
-    for c in [".navigate_section a", "#linktree a", ".linktree a", "div.nav a.nav", "div.nav a"] {
+    for c in [".navigate_section a", "#linktree a", ".linktree a", "div.nav a.nav", "div.nav a", "a.nav-tree", "#bodyarea > div > b > a"] {
         let v: Vec<_> = root.select(&sel(c)).collect();
         if !v.is_empty() {
             return v;
