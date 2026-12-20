@@ -1,6 +1,7 @@
 //! Forum Ark: turn forum pages from any source into a permanent, searchable static site.
 
 pub mod embeds;
+pub mod forumscraper;
 pub mod model;
 pub mod pack;
 pub mod parse;

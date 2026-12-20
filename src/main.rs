@@ -30,6 +30,20 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Import a forumscraper backup: a folder of JSON files, one per thread (searched recursively).
+    ImportForumscraper {
+        /// The backup folder.
+        dir: PathBuf,
+        /// Posts per page on the original forum (vBulletin 5/6 default: 15).
+        #[arg(long, default_value_t = 15)]
+        per_page: usize,
+        /// Breadcrumb entries to leave out at the start (e.g. 2 for "Home" and the site's name).
+        #[arg(long, default_value_t = 1)]
+        skip_crumbs: usize,
+        /// When the backup was made, as YYYYMMDDhhmmss.
+        #[arg(long)]
+        captured_at: String,
+    },
     /// Import saved HTML pages from disk.
     ImportHtml {
         /// HTML files to import.
@@ -180,6 +194,43 @@ enum WaybackCmd {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
+        Cmd::ImportForumscraper { dir, per_page, skip_crumbs, captured_at } => {
+            anyhow::ensure!(captured_at.len() == 14 && captured_at.bytes().all(|b| b.is_ascii_digit()), "--captured-at must be YYYYMMDDhhmmss");
+            let mut store = Store::open(&cli.db)?;
+            let (mut threads, mut pages, mut skipped) = (0u64, 0u64, 0u64);
+            let mut stack = vec![dir.clone()];
+            while let Some(d) = stack.pop() {
+                let mut entries: Vec<_> = fs::read_dir(&d).with_context(|| format!("reading {}", d.display()))?.collect::<std::io::Result<_>>()?;
+                entries.sort_by_key(|e| e.path());
+                for e in entries {
+                    let path = e.path();
+                    if e.file_type()?.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if !matches!(path.extension().and_then(|x| x.to_str()), None | Some("json")) {
+                        continue;
+                    }
+                    let text = fs::read_to_string(&path).unwrap_or_default();
+                    match forumark::forumscraper::thread_pages(&text, per_page, skip_crumbs) {
+                        Ok(Some((url, tps))) => {
+                            for tp in tps {
+                                let page_url = if tp.page > 1 { format!("{url}/page{}", tp.page) } else { url.clone() };
+                                let cap = Capture { url: page_url, captured_at: captured_at.clone(), source: "forumscraper".into() };
+                                store.save(&Page::Thread(tp), &cap)?;
+                                pages += 1;
+                            }
+                            threads += 1;
+                            if threads % 1000 == 0 {
+                                eprintln!("{threads} threads, {pages} pages");
+                            }
+                        }
+                        Ok(None) | Err(_) => skipped += 1,
+                    }
+                }
+            }
+            println!("imported {threads} thread(s) as {pages} page(s); skipped {skipped} file(s)");
+        }
         Cmd::ImportHtml { files, url, captured_at, software } => {
             anyhow::ensure!(url.is_none() || files.len() == 1, "--url can only be used with one file");
             let mut store = Store::open(&cli.db)?;
