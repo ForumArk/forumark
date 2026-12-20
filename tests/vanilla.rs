@@ -73,3 +73,16 @@ fn vanilla_author_after_picture_link() {
     let r = &t.posts[1];
     assert_eq!((r.author.id, r.author.name.as_str()), (Some(331), "tamsin"));
 }
+
+#[test]
+fn vanilla_logo_heading_is_not_the_title() {
+    // Elder Scrolls Online's theme: the site logo is an earlier <h1 class="Logo">.
+    let html = fixture("vanilla_thread.html")
+        .replacen(r#"<div class="Breadcrumbs""#, r#"<h1 class="Logo"><a href="/">Elder Scrolls Online</a></h1><div class="Breadcrumbs""#, 1)
+        .replace(r#"<div class="PageTitle">"#, "<div>")
+        .replace("<h1>Lantern room puzzle hints", r#"<h1 class="H">Lantern room &amp;amp; puzzle hints"#);
+    let url = "https://forums.example.com/game/discussion/5120/lantern-room-puzzle-hints";
+    let Page::Thread(t) = parse_page(&html, url, Software::Auto).unwrap().unwrap() else { panic!("thread") };
+    // ...and escapes titles twice.
+    assert_eq!(t.title, "Lantern room & puzzle hints");
+}
