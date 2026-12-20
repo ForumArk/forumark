@@ -270,6 +270,9 @@ struct Pager {
     /// For "jump to page": page 1's address and the others' with `{n}` for the number.
     first: String,
     pattern: String,
+    /// "Previous" / "Next" addresses (empty on the first / last page).
+    prev: String,
+    next: String,
 }
 
 fn pager(current: u32, total: u32, href: impl Fn(u32) -> String) -> Pager {
@@ -288,7 +291,9 @@ fn pager(current: u32, total: u32, href: impl Fn(u32) -> String) -> Pager {
     }
     // A number that can't occur in an id or path, swapped for the `{n}` placeholder.
     let pattern = href(987_654_321).replace("987654321", "{n}");
-    Pager { current, total, links, first: href(1), pattern }
+    let prev = if current > 1 { href(current - 1) } else { String::new() };
+    let next = if current < total { href(current + 1) } else { String::new() };
+    Pager { current, total, links, first: href(1), pattern, prev, next }
 }
 
 /// Human date from the stored RFC 3339 / naive timestamp.
@@ -1335,6 +1340,14 @@ mod tests {
         }
         assert!(dir.join("pagefind-1").is_dir());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pager_has_prev_and_next() {
+        let p = pager(1, 3, |n| format!("/t/{n}/"));
+        assert_eq!((p.prev.as_str(), p.next.as_str()), ("", "/t/2/"));
+        let p = pager(3, 3, |n| format!("/t/{n}/"));
+        assert_eq!((p.prev.as_str(), p.next.as_str()), ("/t/2/", ""));
     }
 
     #[test]
