@@ -76,12 +76,10 @@ fn parse_discussion(root: ElementRef, url: &str, link: VanillaLink) -> Option<Th
     if posts.is_empty() {
         return None;
     }
-    let title = first(root, "div.PageTitle h1, h1")
-        .map(visible_text)
-        .filter(|t| !t.is_empty())
+    let title = page_title(root)
         .or_else(|| {
             // "<title>Title — Site</title>"
-            let t = visible_text(first(root, "title")?);
+            let t = undo_double_escape(&visible_text(first(root, "title")?));
             Some(t.rsplit_once(" — ").map_or(t.clone(), |(a, _)| a.to_string()))
         })
         .unwrap_or_default();
@@ -179,6 +177,25 @@ fn breadcrumbs(root: ElementRef) -> Vec<Forum> {
     out
 }
 
+/// The page's heading. Tried in order, because some themes (Elder Scrolls Online) put the
+/// site logo in an earlier <h1 class="Logo">.
+fn page_title(root: ElementRef) -> Option<String> {
+    ["div.PageTitle h1", "h1.PageTitle", "h1.H", "h1:not(.Logo)"]
+        .iter()
+        .flat_map(|s| root.select(&sel(s)).map(visible_text).collect::<Vec<_>>())
+        .find(|t| !t.is_empty())
+        .map(|t| undo_double_escape(&t))
+}
+
+/// Some Vanilla sites escape titles twice, so after parsing they still read "Q&amp;As".
+/// Undo one level for the common entities only (a real "&amp;" in a title is very rare).
+fn undo_double_escape(t: &str) -> String {
+    if !t.contains('&') {
+        return t.to_string();
+    }
+    t.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#039;", "'").replace("&amp;", "&")
+}
+
 // ---------------------------------------------------------------- categories
 
 fn parse_category(root: ElementRef, url: &str, id: i64) -> Option<ForumPage> {
@@ -187,7 +204,7 @@ fn parse_category(root: ElementRef, url: &str, id: i64) -> Option<ForumPage> {
     // The last crumb is the category itself.
     let title = match parents.last() {
         Some(f) if f.id == id => parents.pop().map(|f| f.title).unwrap_or_default(),
-        _ => first(root, "div.PageTitle h1, h1.H, h1").map(visible_text).unwrap_or_default(),
+        _ => page_title(root).unwrap_or_default(),
     };
     let parent_id = parents.last().map(|f| f.id);
     let mut threads = Vec::new();
@@ -197,7 +214,7 @@ fn parse_category(root: ElementRef, url: &str, id: i64) -> Option<ForumPage> {
         let Some(VanillaLink::Discussion { id: tid, .. }) = vanilla_link(href) else { continue };
         let Some(tpath) = vanilla_base_path(href) else { continue };
         let author = first(row, ".DiscussionAuthor a, .FirstUser a.UserLink, .MItem.DiscussionAuthor").map(visible_text).filter(|n| !n.is_empty());
-        threads.push(ThreadSummary { id: tid, title: visible_text(a), path: tpath, author });
+        threads.push(ThreadSummary { id: tid, title: undo_double_escape(&visible_text(a)), path: tpath, author });
     }
     if threads.is_empty() {
         threads = react_discussions(root);
