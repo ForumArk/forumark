@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::embeds::embeds_to_links;
-use crate::tidy::{smilies_to_emoji, staff_notes};
+use crate::tidy::{bbcode_images, drop_expand_links, smilies_to_emoji, staff_notes};
 
 use crate::urls::{
     IpbLink, PhpbbLink, SmfLink, VanillaLink, id_after, ipb_entry, ipb_link, normalize_path, page_number,
@@ -293,6 +293,12 @@ impl LinkContext {
         }
         if self.is_forum_url(&absolute) {
             if !is_image {
+                // XenForo quote links: `/goto/post?id=9` (the query is lost in normalize_path).
+                if let Some(pid) = xenforo_goto_post(&absolute) {
+                    if let Some(href) = self.post_href(pid) {
+                        return href;
+                    }
+                }
                 if let Some(link) = phpbb_link(&absolute) {
                     if let Some(local) = self.local_phpbb(link) {
                         return local;
@@ -364,6 +370,12 @@ impl LinkContext {
     }
 }
 
+/// Post id of a XenForo `goto/post?id=N` link.
+fn xenforo_goto_post(url: &str) -> Option<i64> {
+    let rest = &url[url.find("/goto/post?")? + "/goto/post?".len()..];
+    rest.split(['&', '#']).find_map(|kv| kv.strip_prefix("id=")?.parse().ok())
+}
+
 /// Sanitize post HTML and rewrite its links.
 pub fn clean_post_html(html: &str, ctx: &LinkContext) -> String {
     let ctx = ctx.clone();
@@ -387,6 +399,8 @@ pub fn clean_post_html(html: &str, ctx: &LinkContext) -> String {
     let html = embeds_to_links(html);
     let html = smilies_to_emoji(&html);
     let html = staff_notes(&html);
+    let html = bbcode_images(&html);
+    let html = drop_expand_links(&html);
     b.clean(&html).to_string().replace("<img ", "<img loading=\"lazy\" ")
 }
 
@@ -441,6 +455,8 @@ mod tests {
             "https://web.archive.org/web/2/https://forums.example.com/viewtopic.php?t=6"
         );
         assert_eq!(c.rewrite("/threads/a.5/post-99", false), "/rm/threads/5/page-2/#post-99");
+        assert_eq!(c.rewrite("https://web.archive.org/web/20160101000000/https://forums.example.com/goto/post?id=99", false), "/rm/threads/5/page-2/#post-99");
+        assert_eq!(c.rewrite("/goto/post?id=98", false), "https://web.archive.org/web/2/https://forums.example.com/goto/post?id=98");
         let c2 = LinkContext { board_dir: "/forum/".into(), ..c.clone() };
         assert_eq!(
             c2.rewrite("./viewtopic.php?t=6", false),

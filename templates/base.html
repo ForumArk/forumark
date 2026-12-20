@@ -33,6 +33,7 @@
   <div class="wrap header-row">
     <a class="site-name" href="{{ site.base }}"><svg class="logo-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 19h24l-3 7H7z" fill="currentColor"/><path d="M16 4v13M16 5l8 10h-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>{{ site.title }}</a>
     <nav class="header-nav">
+      {% if site.home_url %}<a href="{{ site.home_url }}" class="home-link" title="All archives">{{ site.site_name or "All archives" }}</a>{% endif %}
       <form class="header-search" action="{{ site.base }}search/" role="search">
         <input type="search" name="q" placeholder="Search the archive" aria-label="Search the archive">
       </form>
@@ -50,7 +51,7 @@
 <footer class="site-footer">
   <div class="wrap">
     <p>{{ site.notice }} Original site: {{ site.origin }}{% if site.has_about_page %} · <a href="{{ site.base }}about/">About this forum</a>{% endif %}</p>
-    <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with <a href="{{ site.project_url }}">Forum Ark</a>{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About Forum Ark</a>{% endif %}</p>
+    <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with {% if site.home_url %}<a href="{{ site.home_url }}">Forum Ark</a> (<a href="{{ site.project_url }}">source code</a>){% else %}<a href="{{ site.project_url }}">Forum Ark</a>{% endif %}{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About Forum Ark</a>{% endif %}</p>
   </div>
 </footer>
 <script>

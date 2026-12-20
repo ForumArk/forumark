@@ -27,6 +27,7 @@ fn options(out: &std::path::Path) -> BuildOptions {
         removal_url: Some("/legal/removal/".into()),
         privacy_url: None,
         about_url: None,
+        home_url: None,
         about_page: None,
         notice: "notice".into(),
         threads_per_page: 50,
