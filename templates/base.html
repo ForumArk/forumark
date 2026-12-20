@@ -25,7 +25,6 @@
   } catch (e) {}
 </script>
 <link rel="stylesheet" href="{{ site.base }}assets/style.css">
-<link rel="preconnect" href="https://web.archive.org">
 <link rel="icon" href="{{ site.base }}assets/favicon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -50,7 +49,7 @@
 </div>
 <footer class="site-footer">
   <div class="wrap">
-    <p>{{ site.notice }} Original site: {{ site.origin }}{% if site.has_about_page %} · <a href="{{ site.base }}about/">About this forum</a>{% endif %}</p>
+    <p>{{ site.notice }} Not affiliated with the original forum or its owners. Original site: {{ site.origin }}{% if site.has_about_page %} · <a href="{{ site.base }}about/">About this forum</a>{% endif %}</p>
     <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with {% if site.home_url %}<a href="{{ site.home_url }}">Forum Ark</a> (<a href="{{ site.project_url }}">source code</a>){% else %}<a href="{{ site.project_url }}">Forum Ark</a>{% endif %}{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About Forum Ark</a>{% endif %}</p>
   </div>
 </footer>
