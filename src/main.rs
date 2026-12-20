@@ -44,6 +44,18 @@ enum Cmd {
         #[arg(long)]
         captured_at: String,
     },
+    /// Import a Discourse forum saved as SQLite topic JSON (e.g. the War Thunder forum backup).
+    /// Only pages the backup has are filled; a Wayback import of the forum can add the rest.
+    ImportDiscourseDb {
+        /// The backup's .db file.
+        file: PathBuf,
+        /// The forum's address, e.g. https://forum.warthunder.com
+        #[arg(long)]
+        origin: String,
+        /// When the backup was made, as YYYYMMDDhhmmss.
+        #[arg(long)]
+        captured_at: String,
+    },
     /// Import saved HTML pages from disk.
     ImportHtml {
         /// HTML files to import.
@@ -230,6 +242,27 @@ fn main() -> Result<()> {
                 }
             }
             println!("imported {threads} thread(s) as {pages} page(s); skipped {skipped} file(s)");
+        }
+        Cmd::ImportDiscourseDb { file, origin, captured_at } => {
+            anyhow::ensure!(captured_at.len() == 14 && captured_at.bytes().all(|b| b.is_ascii_digit()), "--captured-at must be YYYYMMDDhhmmss");
+            let origin = origin.trim_end_matches('/').to_string();
+            let backup = forumark::discourse_db::Backup::open(&file)?;
+            let mut store = Store::open(&cli.db)?;
+            let (mut threads, mut pages) = (0u64, 0u64);
+            let skipped = backup.for_each_topic(|tps| {
+                for tp in tps {
+                    let url = if tp.page > 1 { format!("{origin}{}?page={}", tp.path, tp.page) } else { format!("{origin}{}", tp.path) };
+                    let cap = Capture { url, captured_at: captured_at.clone(), source: "discourse-db".into() };
+                    store.save(&Page::Thread(tp), &cap)?;
+                    pages += 1;
+                }
+                threads += 1;
+                if threads % 5000 == 0 {
+                    eprintln!("{threads} topics, {pages} pages");
+                }
+                Ok(())
+            })?;
+            println!("imported {threads} topic(s) as {pages} page(s); skipped {skipped}");
         }
         Cmd::ImportHtml { files, url, captured_at, software } => {
             anyhow::ensure!(url.is_none() || files.len() == 1, "--url can only be used with one file");
