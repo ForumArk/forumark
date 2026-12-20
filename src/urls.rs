@@ -927,6 +927,23 @@ pub fn discourse_link(url: &str) -> Option<DiscourseLink> {
 /// and the HTML with HTTrack's local file names turned back into script addresses
 /// (`showthread0d84-2.html?threadid=5` → `showthread.php?threadid=5`), so links resolve
 /// like on the live forum. `None` for pages without the note.
+/// A page saved under its own address as folders (`…/http:/host/path?query`, as wget -x
+/// and HTTrack's "new/" trees do): rebuild the address. The `#fragment` is dropped.
+pub fn url_from_saved_path(path: &str) -> Option<String> {
+    for scheme in ["http", "https"] {
+        let marker = format!("/{scheme}:/");
+        if let Some(i) = path.find(&marker).or_else(|| path.starts_with(&marker[1..]).then_some(0).map(|_| usize::MAX)) {
+            let rest = if i == usize::MAX { &path[marker.len() - 1..] } else { &path[i + marker.len()..] };
+            let rest = rest.split('#').next().unwrap_or(rest);
+            if rest.is_empty() || !rest.contains('.') {
+                return None;
+            }
+            return Some(format!("{scheme}://{rest}"));
+        }
+    }
+    None
+}
+
 pub fn undo_httrack(html: &str) -> Option<(String, String, Option<String>)> {
     let i = html.find("Mirrored from ")?;
     let rest = &html[i + 14..];
@@ -1196,6 +1213,16 @@ mod tests {
         assert_eq!(discourse_link("https://f.example/c/x/10/l/latest"), Some(Category { id: 10, page: 1 }));
         assert_eq!(discourse_link("https://f.example/c/x/10/l/top"), None);
         assert_eq!(discourse_link("https://f.example/u/someone"), None);
+    }
+
+    #[test]
+    fn saved_path_urls() {
+        assert_eq!(
+            url_from_saved_path("dump/new/http:/forums.x.com/index.php?/topic/12-a/page-3").as_deref(),
+            Some("http://forums.x.com/index.php?/topic/12-a/page-3")
+        );
+        assert_eq!(url_from_saved_path("http:/f.x.com/t/1#entry5").as_deref(), Some("http://f.x.com/t/1"));
+        assert_eq!(url_from_saved_path("dump/x/index1234.html"), None);
     }
 
     #[test]

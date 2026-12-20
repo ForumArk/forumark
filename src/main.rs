@@ -276,7 +276,9 @@ fn main() -> Result<()> {
                     Some((fixed, u, at)) => (fixed, Some(u), at),
                     None => (html, None, None),
                 };
-                let page_url = url.clone().or(mirrored_url).unwrap_or_else(|| file.display().to_string());
+                // Mirrors saved as host/path folders (wget -x, HTTrack "new/" trees): the path is the address.
+                let saved_url = forumark::urls::url_from_saved_path(&file.to_string_lossy());
+                let page_url = url.clone().or(mirrored_url).or(saved_url).unwrap_or_else(|| file.display().to_string());
                 let when = match (&captured_at, mirrored_at) {
                     (Some(t), _) => t.clone(),
                     (None, Some(t)) => t,

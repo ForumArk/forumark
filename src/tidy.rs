@@ -11,7 +11,7 @@ use std::borrow::Cow;
 /// Replace sprite smilies with emoji. Smilies with a real image URL are left alone.
 pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
     if !html.contains("smilie") && !html.contains("Smilie") && !html.contains("/smiles/") && !html.contains("smiley") && !html.contains("Smileys/")
-        && !html.contains("style_emoticons/") && !html.contains("bbc_emoticon")
+        && !html.contains("style_emoticons/") && !html.contains("bbc_emoticon") && !html.contains("html/emoticons/")
     {
         return Cow::Borrowed(html);
     }
@@ -50,6 +50,60 @@ pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Old IPB 1 quote and code blocks, still inside posts on IPB 2/3 boards that were upgraded
+/// (Xbox-Scene). They are tables wrapped in marker comments, and the opening part often
+/// closes the post's own `<div>` early, so the rest of the post falls outside it. Run on the
+/// whole page before parsing: each block becomes a plain blockquote / pre.
+pub fn ipb_legacy_markup(html: &str) -> Cow<'_, str> {
+    if !html.contains("<!--QuoteBegin") && !html.contains("<!--c1-->") {
+        return Cow::Borrowed(html);
+    }
+    let s = replace_marked(html, "<!--QuoteBegin", "<!--QuoteEBegin-->", |inner| {
+        let head = inner
+            .find("<b>QUOTE</b>")
+            .map(|i| {
+                let rest = &inner[i..];
+                let cell = rest.find("</td>").map_or(rest, |j| &rest[..j]);
+                strip_tags(cell).split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+            .unwrap_or_else(|| "QUOTE".into());
+        format!("<blockquote class=\"ipsBlockquote\"><cite>{head}</cite>")
+    });
+    let s = replace_marked(&s, "<!--QuoteEnd-->", "<!--QuoteEEnd-->", |_| "</blockquote>".into());
+    let s = replace_marked(&s, "<!--c1-->", "<!--ec1-->", |_| "<pre class=\"code\">".into());
+    let s = replace_marked(&s, "<!--c2-->", "<!--ec2-->", |_| "</pre>".into());
+    Cow::Owned(s)
+}
+
+/// Replace every `start … end` span (first `end` after each `start`) with `f(inner)`.
+fn replace_marked(html: &str, start: &str, end: &str, f: impl Fn(&str) -> String) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find(start) {
+        let Some(j) = rest[i + start.len()..].find(end) else { break };
+        let inner = &rest[i + start.len()..i + start.len() + j];
+        out.push_str(&rest[..i]);
+        out.push_str(&f(inner));
+        rest = &rest[i + start.len() + j + end.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// File name (without extension) of a phpBB smilie image, e.g. `icon_e_wink`.
 fn phpbb_smilie(tag: &str) -> Option<String> {
     let src = attr(tag, "src")?;
@@ -59,7 +113,9 @@ fn phpbb_smilie(tag: &str) -> Option<String> {
     // IPB keeps them in `style_emoticons/<set>/` (class `bbc_emoticon` in IPB 3).
     let is_smilie = tag.contains("class=\"smilies\"") || src.contains("images/smilies/") || src.contains("images/smiles/")
         || tag.contains("class=\"smiley\"") || src.contains("/Smileys/")
-        || src.contains("style_emoticons/") || tag.contains("bbc_emoticon");
+        || src.contains("style_emoticons/") || tag.contains("bbc_emoticon")
+        // IPB 1 kept them in `html/emoticons/` (still in old posts on upgraded boards).
+        || src.contains("html/emoticons/");
     if !is_smilie {
         return None;
     }
@@ -124,6 +180,7 @@ fn phpbb_emoji(stem: &str) -> Option<&'static str> {
         "glare" => "😠",
         "sneaky" => "😏",
         "blush" => "😊",
+        "beerchug" => "🍻",
         _ => return None,
     })
 }
@@ -393,6 +450,18 @@ mod tests {
         );
         assert_eq!(staff_notes("[CLOSED].[/CLOSED]"), r#"<span class="staff-note">Thread closed</span>"#);
         assert_eq!(staff_notes("a [move] but never closed"), "a [move] but never closed");
+    }
+
+    #[test]
+    fn ipb1_legacy_quotes_and_code() {
+        let h = "<div class='post'><!--QuoteBegin-Gam+Apr 16 2004--></div><table><tr><td><b>QUOTE</b> (Gam @ Apr 16 2004)</td></tr><tr><td id='QUOTE'><!--QuoteEBegin--> hi <!--QuoteEnd--> </td></tr></table><div class='postcolor'> <!--QuoteEEnd--> reply <!--c1--><div class=\"codetop\">CODE</div><div class=\"codemain\"><!--ec1-->x=1<!--c2--></div><!--ec2--> end</div>";
+        let out = ipb_legacy_markup(h);
+        assert_eq!(
+            out,
+            "<div class='post'><blockquote class=\"ipsBlockquote\"><cite>QUOTE (Gam @ Apr 16 2004)</cite> hi </blockquote> reply <pre class=\"code\">x=1</pre> end</div>"
+        );
+        let img = "<span rel='lightbox'><img class='bbc_img' src='html/emoticons/smile.html' alt='smile.gif' /></span>";
+        assert!(smilies_to_emoji(img).contains("🙂"), "{}", smilies_to_emoji(img));
     }
 
     #[test]
