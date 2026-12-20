@@ -385,6 +385,27 @@ fn pagination(root: ElementRef) -> (u32, u32) {
             }
         }
     }
+    // IPB 3 skins without "Page X of Y" (Dream.In.Code): <li class='active'>2</li> in
+    // ul.pagination, total from the page jump script (`totalPages: 7`) or the page links.
+    for ul in root.select(&sel("ul.pagination")) {
+        let Some(cur) = ul.select(&sel("li.active")).find_map(|li| text_of(li).trim().parse::<u32>().ok()) else {
+            continue;
+        };
+        let mut total = cur;
+        for a in ul.select(&sel("li a")) {
+            if let Ok(n) = text_of(a).trim().parse::<u32>() {
+                total = total.max(n);
+            }
+        }
+        let html = ul.html();
+        if let Some(i) = html.find("totalPages:") {
+            let digits: String = html[i + 11..].trim_start().chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(n) = digits.parse::<u32>() {
+                total = total.max(n);
+            }
+        }
+        return (cur, total);
+    }
     // IPB 1/2: <span class="pagecurrent">3</span>, "37 Pages" in the page jump.
     if let Some(cur) = first(root, "span.pagecurrent").and_then(|e| text_of(e).parse::<u32>().ok()) {
         let mut total = cur;

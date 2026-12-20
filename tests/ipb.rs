@@ -81,3 +81,16 @@ fn ipb_post_link_page_uses_canonical_topic() {
     assert_eq!(t.thread_id, 14084);
     assert_eq!(t.path, "/topic/14084-survival-meters/");
 }
+
+#[test]
+fn ipb3_pagination_without_page_x_of_y() {
+    // Some IPB 3 skins (Dream.In.Code) show no "Page X of Y"; the page jump only has a script.
+    let html = fixture("ipb3_topic.html").replace(
+        "<ul class='pages left'><li class='pagejump clickable pj0'>Page 2 of 7</li><li class='page active'>2</li></ul>",
+        "<ul class='pagination left'><li class='pagejump clickable pj0'><script>ipb.global.registerPageJump('0', { url: \"x\", stKey: 'st', perPage: 15, totalPages: 5 } );</script></li><li><a href=\"http://www.example.org/topic/14084-survival-meters/\">1</a></li><li class='active'>2</li><li><a href=\"http://www.example.org/topic/14084-survival-meters/page__st__30\">3</a></li></ul>",
+    );
+    assert!(!html.contains("Page 2 of 7"));
+    let url = "http://www.example.org/topic/14084-survival-meters/page__st__15";
+    let Page::Thread(t) = parse_page(&html, url, Software::Auto).unwrap().unwrap() else { panic!("thread") };
+    assert_eq!((t.page, t.total_pages), (2, 5));
+}
