@@ -345,11 +345,12 @@ fn main() -> Result<()> {
             };
             let r = forumark::site::build(&store, &opts)?;
             println!(
-                "built {} pages into {} ({} thread pages, {} not preserved); search indexed {} pages; sitemap {} urls",
+                "built {} pages into {} ({} thread pages, {} not preserved, {} short threads kept out of search engines); search indexed {} pages; sitemap {} urls",
                 r.pages,
                 out.display(),
                 r.thread_pages,
                 r.missing_thread_pages,
+                r.thin_threads,
                 r.search_pages_indexed,
                 r.sitemap_urls
             );
