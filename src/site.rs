@@ -153,6 +153,22 @@ fn snippet(text: &str, max: usize) -> String {
     }
 }
 
+/// A thread too short to be worth a search engine's time: one page and either a single post
+/// under 80 words (no replies: often an automatic news teaser or a deal) or under 40 words in
+/// all. Google judges a site by its average page, so these stay on the site and in its own
+/// search but get `noindex` and are left out of the sitemap (Dec 2026 core update).
+fn thin_thread<'a>(pages: u32, texts: impl Iterator<Item = &'a str>) -> bool {
+    if pages > 1 {
+        return false;
+    }
+    let (mut posts, mut words) = (0usize, 0usize);
+    for t in texts {
+        posts += 1;
+        words += t.split_whitespace().count();
+    }
+    posts > 0 && ((posts == 1 && words < 80) || words < 40)
+}
+
 /// One post as thread metadata needs it.
 struct PostText {
     id: i64,
@@ -225,6 +241,8 @@ pub struct BuildReport {
     pub pages: usize,
     pub thread_pages: usize,
     pub missing_thread_pages: usize,
+    /// Short one-page threads kept out of search engines (`thin_thread`).
+    pub thin_threads: usize,
     pub search_pages_indexed: usize,
     pub sitemap_urls: usize,
 }
@@ -842,6 +860,10 @@ impl<'a> Builder<'a> {
             };
             let max_page = by_page.keys().copied().max().unwrap_or(1);
             let total = total_pages.max(max_page).max(1);
+            let thin = thin_thread(total, text_by_page.values().flatten().map(|p| p.text.as_str()));
+            if thin {
+                self.report.thin_threads += 1;
+            }
             let crumbs = forum_id.map(|f| self.forum_chain(f)).unwrap_or_default();
             let forum_title = crumbs.last().map(|c| c.title.clone()).unwrap_or_default();
             let original_thread = self.links.original(&path);
@@ -867,7 +889,10 @@ impl<'a> Builder<'a> {
                 };
                 let dir = local_href("", "threads", tid, page);
                 let texts = text_by_page.remove(&page).unwrap_or_default();
-                let meta = self.thread_meta(&title, &original_thread, &dir, page, &texts, &summary);
+                let mut meta = self.thread_meta(&title, &original_thread, &dir, page, &texts, &summary);
+                if thin {
+                    meta = PageMeta { noindex: true, ..Default::default() };
+                }
                 self.render("thread.html", &dir, ctx, meta)?;
                 self.report.thread_pages += 1;
             }
@@ -1320,6 +1345,21 @@ fn parallel_merge_ui(js: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thin_threads_are_short_one_page_threads() {
+        let words = |n: usize| vec!["word"; n].join(" ");
+        let (w30, w60, w100) = (words(30), words(60), words(100));
+        // A lone short post (a news teaser) is thin; a lone long one is not.
+        assert!(thin_thread(1, [w60.as_str()].into_iter()));
+        assert!(!thin_thread(1, [w100.as_str()].into_iter()));
+        // Replies count: two posts are fine unless both are tiny.
+        assert!(!thin_thread(1, [w30.as_str(), w30.as_str()].into_iter()));
+        assert!(thin_thread(1, ["thanks", "bump"].into_iter()));
+        // Longer threads and threads with nothing preserved are never "thin".
+        assert!(!thin_thread(2, [w30.as_str()].into_iter()));
+        assert!(!thin_thread(1, std::iter::empty()));
+    }
 
     #[test]
     fn search_parts_are_joined_at_once() {
