@@ -40,7 +40,7 @@ fn compressible(path: &str) -> bool {
 }
 
 /// FNV-1a 64-bit: plenty for telling versions of one file apart (not for security).
-fn etag(data: &[u8]) -> String {
+pub(crate) fn etag(data: &[u8]) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
     for b in data {
         h ^= *b as u64;
@@ -62,12 +62,26 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-struct Row {
-    path: String,
-    data: Vec<u8>,
-    gzip: bool,
-    etag: String,
-    raw_len: usize,
+pub(crate) struct Row {
+    pub path: String,
+    pub data: Vec<u8>,
+    pub gzip: bool,
+    pub etag: String,
+    pub raw_len: usize,
+}
+
+/// The one way pages are compressed in a pack. `delta` repeats it on the server and expects
+/// the very same bytes, so a change here makes deltas between old and new packs bigger once.
+pub(crate) fn gzip(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::new(9));
+    enc.write_all(raw)?;
+    Ok(enc.finish()?)
+}
+
+pub(crate) fn gunzip(z: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(z.len() * 4);
+    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(z), &mut out)?;
+    Ok(out)
 }
 
 fn read_row(dir: &Path, file: &Path) -> Result<Row> {
@@ -75,9 +89,7 @@ fn read_row(dir: &Path, file: &Path) -> Result<Row> {
     let raw = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let (raw_len, etag) = (raw.len(), etag(&raw));
     if compressible(&path) && raw_len > 200 {
-        let mut enc = GzEncoder::new(Vec::with_capacity(raw_len / 3), Compression::new(9));
-        enc.write_all(&raw)?;
-        let z = enc.finish()?;
+        let z = gzip(&raw)?;
         if z.len() < raw_len {
             return Ok(Row { path, data: z, gzip: true, etag, raw_len });
         }
@@ -85,8 +97,51 @@ fn read_row(dir: &Path, file: &Path) -> Result<Row> {
     Ok(Row { path, data: raw, gzip: false, etag, raw_len })
 }
 
-/// Pack every file under `dir` into a new pack at `out` (written next to it, then renamed,
-/// so a half-written pack never takes the place of a good one).
+/// Writes a pack: `create`, `insert` every row in order, `finish`. The file depends only on
+/// the rows, their order and `created`, so the same input gives the same bytes anywhere
+/// (`delta` relies on that). Written next to `out`, then renamed, so a half-written pack
+/// never takes the place of a good one.
+pub(crate) struct PackWriter {
+    conn: Connection,
+    tmp: PathBuf,
+    files: usize,
+}
+
+const INSERT: &str = "INSERT INTO files (path, data, gzip, etag) VALUES (?1, ?2, ?3, ?4)";
+
+impl PackWriter {
+    pub fn create(out: &Path) -> Result<Self> {
+        let tmp = out.with_extension("pack.tmp");
+        let _ = fs::remove_file(&tmp);
+        let conn = Connection::open(&tmp)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA page_size = 4096;
+             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             CREATE TABLE files (path TEXT PRIMARY KEY, data BLOB NOT NULL, gzip INTEGER NOT NULL, etag TEXT NOT NULL);
+             BEGIN;",
+        )?;
+        Ok(PackWriter { conn, tmp, files: 0 })
+    }
+
+    pub fn insert(&mut self, path: &str, data: &[u8], gzip: bool, etag: &str) -> Result<()> {
+        self.conn.prepare_cached(INSERT)?.execute(params![path, data, gzip as i64, etag])?;
+        self.files += 1;
+        Ok(())
+    }
+
+    /// Finish the file and return where it is; the caller renames it into place.
+    pub fn finish(self, created: &str) -> Result<PathBuf> {
+        let PackWriter { conn, tmp, files } = self;
+        conn.execute("INSERT INTO meta VALUES ('format', ?1)", [FORMAT])?;
+        conn.execute("INSERT INTO meta VALUES ('created', ?1)", [created])?;
+        conn.execute("INSERT INTO meta VALUES ('files', ?1)", [files.to_string()])?;
+        conn.execute_batch("COMMIT; ANALYZE;")?;
+        conn.close().map_err(|(_, e)| e)?;
+        Ok(tmp)
+    }
+}
+
+/// Pack every file under `dir` into a new pack at `out`.
 pub fn pack_dir(dir: &Path, out: &Path) -> Result<PackReport> {
     if !dir.join("index.html").is_file() {
         bail!("{} has no index.html: not a built site", dir.display());
@@ -95,35 +150,19 @@ pub fn pack_dir(dir: &Path, out: &Path) -> Result<PackReport> {
     walk(dir, &mut files)?;
     files.sort();
 
-    let tmp = out.with_extension("pack.tmp");
-    let _ = fs::remove_file(&tmp);
-    let mut conn = Connection::open(&tmp)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF; PRAGMA page_size = 4096;
-         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         CREATE TABLE files (path TEXT PRIMARY KEY, data BLOB NOT NULL, gzip INTEGER NOT NULL, etag TEXT NOT NULL);",
-    )?;
+    let mut w = PackWriter::create(out)?;
     let mut report = PackReport::default();
-    let tx = conn.transaction()?;
-    {
-        let mut ins = tx.prepare("INSERT INTO files (path, data, gzip, etag) VALUES (?1, ?2, ?3, ?4)")?;
-        // Reading and compressing is spread over all cores; rows go in one by one, in order.
-        for batch in files.chunks(2_000) {
-            let rows: Vec<Row> = batch.par_iter().map(|f| read_row(dir, f)).collect::<Result<_>>()?;
-            for r in rows {
-                report.bytes_in += r.raw_len as u64;
-                report.bytes_out += r.data.len() as u64;
-                ins.execute(params![r.path, r.data, r.gzip as i64, r.etag])?;
-                report.files += 1;
-            }
+    // Reading and compressing is spread over all cores; rows go in one by one, in order.
+    for batch in files.chunks(2_000) {
+        let rows: Vec<Row> = batch.par_iter().map(|f| read_row(dir, f)).collect::<Result<_>>()?;
+        for r in rows {
+            report.bytes_in += r.raw_len as u64;
+            report.bytes_out += r.data.len() as u64;
+            w.insert(&r.path, &r.data, r.gzip, &r.etag)?;
+            report.files += 1;
         }
     }
-    tx.execute("INSERT INTO meta VALUES ('format', ?1)", [FORMAT])?;
-    tx.execute("INSERT INTO meta VALUES ('created', ?1)", [chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string()])?;
-    tx.execute("INSERT INTO meta VALUES ('files', ?1)", [report.files.to_string()])?;
-    tx.commit()?;
-    conn.execute_batch("ANALYZE;")?;
-    drop(conn);
+    let tmp = w.finish(&chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string())?;
     fs::rename(&tmp, out).with_context(|| format!("renaming to {}", out.display()))?;
     Ok(report)
 }
@@ -137,11 +176,7 @@ pub fn read_file(pack: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     Ok(match row {
         None => None,
         Some((data, 0)) => Some(data),
-        Some((data, _)) => {
-            let mut out = Vec::new();
-            std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&data[..]), &mut out)?;
-            Some(out)
-        }
+        Some((data, _)) => Some(gunzip(&data)?),
     })
 }
 
