@@ -23,8 +23,12 @@
     var t = localStorage.getItem('fa-theme'); if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
     var s = localStorage.getItem('fa-text'); if (s === 'large') document.documentElement.dataset.text = s;
   } catch (e) {}
+{%- if images %}
+  document.documentElement.classList.add('img-js'); // image loading boxes, see page.js
+{%- endif %}
 </script>
-<link rel="stylesheet" href="{{ site.base }}assets/style.css">
+<link rel="stylesheet" href="{{ site.base }}assets/style.css?v={{ site.css_version }}">
+<script src="{{ site.base }}assets/page.js?v={{ site.js_version }}" defer{% if images %} onerror="document.documentElement.classList.remove('img-js')"{% endif %}></script>
 <link rel="icon" href="{{ site.base }}assets/favicon.svg" type="image/svg+xml">
 </head>
 <body>
@@ -53,18 +57,5 @@
     <p>Want your posts removed? {% if site.removal_url %}See <a href="{{ site.removal_url }}">removal requests</a> or email{% else %}Email{% endif %} <a href="mailto:{{ site.contact }}">{{ site.contact }}</a>. · Preserved with {% if site.home_url %}<a href="{{ site.home_url }}">Forum Ark</a> (<a href="{{ site.project_url }}">source code</a>){% else %}<a href="{{ site.project_url }}">Forum Ark</a>{% endif %}{% if site.privacy_url %} · <a href="{{ site.privacy_url }}">Privacy</a>{% endif %}{% if site.about_url %} · <a href="{{ site.about_url }}">About Forum Ark</a>{% endif %}</p>
   </div>
 </footer>
-<script>
-  // "Jump to page" on long threads and boards (hidden without JavaScript).
-  document.querySelectorAll('.pager-jump').forEach(function (f) {
-    f.hidden = false;
-    f.addEventListener('submit', function (e) {
-      e.preventDefault();
-      var n = parseInt(f.querySelector('input').value, 10), total = parseInt(f.dataset.total, 10);
-      if (!(n >= 1)) return;
-      n = Math.min(n, total);
-      location.href = n === 1 ? f.dataset.first : f.dataset.pattern.replace('{n}', n);
-    });
-  });
-</script>
 </body>
 </html>
