@@ -170,6 +170,9 @@ enum Cmd {
     Wayback(WaybackCmd),
     /// Show what the archive contains.
     Stats,
+    /// Look for signs of lost or wrongly read posts. Ends with an error when there are more of
+    /// them than a normal forum has, so a script can stop before publishing.
+    Check,
 }
 
 #[derive(Subcommand)]
@@ -467,6 +470,19 @@ fn main() -> Result<()> {
                 r.bytes_in as f64 / 1e6,
                 r.bytes_out as f64 / 1e6
             );
+        }
+        Cmd::Check => {
+            let found = forumark::check::check(&cli.db)?;
+            let mut problems = 0;
+            for f in &found {
+                let mark = if f.is_problem() { problems += 1; "PROBLEM" } else if f.count > 0 { "note   " } else { "ok     " };
+                print!("{mark} {}: {} of {} ({:.2}%, limit {}%)", f.what, f.count, f.of, f.percent(), f.limit);
+                if f.count > 0 {
+                    print!(", e.g. thread {}", f.examples.iter().map(i64::to_string).collect::<Vec<_>>().join(", "));
+                }
+                println!();
+            }
+            anyhow::ensure!(problems == 0, "{problems} problem(s) found: look at the example threads before publishing");
         }
         Cmd::Stats => {
             let s = Store::open(&cli.db)?.stats()?;

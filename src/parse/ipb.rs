@@ -164,6 +164,7 @@ fn bodies(root: ElementRef) -> Vec<(ElementRef, ElementRef, i64)> {
 
 fn parse_posts(root: ElementRef) -> Vec<Post> {
     let mut posts: Vec<Post> = Vec::new();
+    let mut now: Option<Option<String>> = None; // the forum's clock, looked up when needed
     for (container, body, id) in bodies(root) {
         if posts.iter().any(|p| p.id == id) {
             continue;
@@ -215,7 +216,10 @@ fn parse_posts(root: ElementRef) -> Vec<Post> {
                 container
                     .select(&sel(".posted_info, .postdetails, .post_date, .postdate"))
                     .filter(|e| !in_body(e))
-                    .find_map(|e| date_from(&text_of(e)))
+                    .find_map(|e| {
+                        let t = text_of(e);
+                        date_from(&t).or_else(|| relative_date(&t, now.get_or_insert_with(|| forum_clock(root)).as_deref()?))
+                    })
             });
 
         posts.push(Post {
@@ -291,7 +295,7 @@ fn date_from(t: &str) -> Option<String> {
     let t = t.strip_prefix("Posted").unwrap_or(t).trim();
     let t = t.trim_start_matches(|c: char| c == ':' || c.is_whitespace());
     if t.starts_with("Today") || t.starts_with("Yesterday") {
-        return None; // relative to a capture day we don't know here
+        return None; // see relative_date
     }
     // Ordinals: "12th July 2008 - 05:03 PM".
     let words: Vec<String> = t
@@ -305,6 +309,25 @@ fn date_from(t: &str) -> Option<String> {
         .collect();
     let t = words.join(" ");
     parse_date(&t).or_else(|| parse_date(&t.replace(", ", " ")))
+}
+
+/// The forum's own clock at the bottom of IPB 1/2 pages: "Time is now: 17th June 2010 - 04:51 AM".
+fn forum_clock(root: ElementRef) -> Option<String> {
+    let mut texts = root.text().skip_while(|t| !t.contains("Time is now")).take(3).collect::<String>();
+    let at = texts.rfind("Time is now")?;
+    texts.drain(..at + "Time is now".len());
+    date_from(texts.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ").as_str())
+}
+
+/// "Yesterday, 12:56 AM" on a page whose clock says `now`.
+fn relative_date(t: &str, now: &str) -> Option<String> {
+    let at = t.find("Yesterday").or_else(|| t.find("Today"))?;
+    let (days, time) = match t[at..].strip_prefix("Yesterday") {
+        Some(rest) => (1, rest),
+        None => (0, &t[at + "Today".len()..]),
+    };
+    let day = chrono::NaiveDate::parse_from_str(now.get(..10)?, "%Y-%m-%d").ok()? - chrono::Duration::days(days);
+    date_from(&format!("{}, {}", day.format("%b %-d %Y"), time.trim_start_matches([',', ' ', '-'])))
 }
 
 fn attachments(container: ElementRef) -> Vec<Attachment> {
@@ -501,5 +524,13 @@ mod tests {
         assert_eq!(date_from("Posted 15 September 2013 - 04:13 AM").as_deref(), Some("2013-09-15T04:13:00"));
         assert_eq!(date_from("12th July 2008 - 05:03 PM").as_deref(), Some("2008-07-12T17:03:00"));
         assert_eq!(date_from("Today, 05:03 PM"), None);
+        let now = "2010-03-01T04:51:00";
+        assert_eq!(relative_date("Yesterday, 12:56 AM", now).as_deref(), Some("2010-02-28T00:56:00"));
+        assert_eq!(relative_date("Posted Today, 04:03 AM", now).as_deref(), Some("2010-03-01T04:03:00"));
+        assert_eq!(relative_date("some time ago", now), None);
+        for clock in ["Time is now: 17th June 2010 - 04:51 AM", "<b>Time is now:</b> 17th June 2010 - 04:51 AM"] {
+            let doc = Html::parse_document(&format!("<p>x</p><table><tr><td>{clock}</td></tr></table><p>IP.Board</p>"));
+            assert_eq!(forum_clock(doc.root_element()).as_deref(), Some("2010-06-17T04:51:00"), "{clock}");
+        }
     }
 }
