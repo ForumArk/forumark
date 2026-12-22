@@ -6,7 +6,7 @@ Forum Ark turns a forum into a permanent, searchable **static website**: plain H
 
 It can rebuild a forum that is already gone, from the copies saved by the Internet Archive's **Wayback Machine**.
 
-Live example: the RPG Maker Forums archive at [thecodelair.com](https://thecodelair.com) (being restored).
+Live example: [thecodelair.com](https://thecodelair.com), with the RPG Maker Forums, the iMore forums and more.
 
 ## What you get
 
@@ -28,6 +28,8 @@ Supported forum software today:
 | **SMF** (Simple Machines Forum) | 1.x and 2.0–2.1 | Default and custom themes, both `index.php?topic=1.0` and `index.php/topic,1.0.html` addresses. |
 | **IP.Board** (Invision Power Board / Invision Community) | 2.x, 3.x and 4.x | `index.php?showtopic=1` and friendly `/topic/1-title/` addresses. IP.Board 2 images that were hidden from guests (`(IMG:…)`) are shown again. |
 | **Vanilla Forums** | 2.x and the hosted Vanilla theme | `/discussion/12/title` and `/categories/name` addresses; one community per archive on sites with several (`example.com/game/`). Thread lists that newer themes build with JavaScript are read from the page's data. Outside links lose Vanilla's "leaving" page. |
+| **vBulletin** | 3 and 4 | `showthread.php?t=12` and friendly addresses, including vBSEO ones (those need `--prefix` for each board's folder). |
+| **Discourse** | | The plain pages it shows to crawlers. |
 
 The software is detected automatically for each page. More parsers are welcome (see *Contributing*).
 
@@ -52,7 +54,7 @@ Everything is stored in one database file (`archive.db` by default, change it wi
 forumark wayback list --host forums.example.com
 #    A phpBB board in a sub-folder: include the folder, and say which software it is
 #    forumark wayback list --host www.example.com/phpBB2 --software phpbb
-#    (--software can be xenforo, phpbb, smf, ipb or vanilla; the default tries all of them)
+#    (--software can be xenforo, phpbb, smf, ipb, vanilla, vbulletin or discourse; the default tries all of them)
 #    Domain taken over by spam or parked after the forum died? Ignore the later captures:
 #    forumark wayback list --host forums.example.com --until 20160531
 
@@ -65,6 +67,7 @@ forumark wayback fetch --raw-dir raw --retry-errors --workers 2 --delay-ms 2000
 # 4. See what you have
 forumark wayback status
 forumark stats
+forumark check     # signs of lost or wrongly read posts, with example threads to look at
 
 # After updating forumark (better page reading), read the saved pages again
 # without downloading anything. Start from a fresh copy of the database:
@@ -142,11 +145,11 @@ Forum Ark is built to be a good guest. Please keep it that way:
 ## How it works
 
 ```
-Wayback CDX list ──▶ polite fetch ──▶ parser (XenForo 1/2) ──▶ SQLite (newest capture wins) ──▶ static site + search index
+Wayback CDX list ──▶ polite fetch ──▶ parser (per software) ──▶ SQLite (newest capture wins) ──▶ static site + search index
 ```
 
 - `src/wayback.rs`: lists captures through the CDX API and fetches them with retries and backoff (the Wayback Machine is often briefly offline).
-- `src/parse/`: one parser per forum software (`xenforo.rs`, `phpbb.rs`, `smf.rs`, `ipb.rs`, `vanilla.rs`), turning a page into threads, posts, forums and members.
+- `src/parse/`: one parser per forum software (`xenforo.rs`, `phpbb.rs`, `smf.rs`, `ipb.rs`, `vanilla.rs`, `vbulletin.rs`, `discourse.rs`), turning a page into threads, posts, forums and members.
 - `src/store.rs`: the SQLite archive. A forum-listing row never overwrites data from the thread page itself.
 - `src/sanitize.rs`: cleans post HTML and rewrites links (internal links stay inside the archive, images and files go to the Wayback Machine).
 - `src/site.rs` + `templates/`: builds the website. Templates and CSS are compiled into the program.
@@ -155,7 +158,7 @@ Run the tests with `cargo test`.
 
 ## Contributing
 
-Bug reports and new forum parsers (vBulletin, Invision, MyBB, Discourse, …) are very welcome. A parser is one file in `src/parse/` plus a few saved example pages in `tests/fixtures/`. Please use made-up example content in fixtures, not real people's posts.
+Bug reports and new forum parsers (MyBB, vBulletin 5, Invision, …) are very welcome. A parser is one file in `src/parse/` plus a few saved example pages in `tests/fixtures/`. Please use made-up example content in fixtures, not real people's posts.
 
 **Is your forum closing?** Open an issue with its address and closing date.
 
