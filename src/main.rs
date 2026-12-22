@@ -133,7 +133,7 @@ enum Cmd {
         /// Skip the search index (faster previews).
         #[arg(long)]
         no_search: bool,
-        /// Thread pages per search index part (lower = less memory while building).
+        /// Thread pages indexed at a time (lower = less memory while building; the result is the same).
         #[arg(long, default_value_t = 12000)]
         search_chunk: usize,
         /// Public address of the site, e.g. https://example.org (enables sitemap.xml,

@@ -10,7 +10,7 @@
 //! <collection>/[<board id>/]index.html   curated A–Z lists (optional)
 //! sitemap.xml, sitemap-N.xml      for search engines (with --public-url)
 //! assets/style.css
-//! pagefind/, pagefind-N/          search index parts + UI
+//! pagefind/                       search index + UI
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
@@ -33,6 +33,7 @@ use crate::tidy::fix_text;
 use crate::quotes::Seen;
 use crate::removals::{Applied, Removals, hide_emails, scrub_names};
 use crate::sanitize::{KnownPages, LinkContext, clean_post_html, local_href};
+use crate::search_merge::{COMMON_WORDS, merge_parts, patch_loader};
 use crate::store::Store;
 
 /// Post text for descriptions and structured data. Databases made before 0.9.0 can hold
@@ -68,9 +69,9 @@ pub struct BuildOptions {
     pub threads_per_page: usize,
     /// Skip building the search index (faster, for tests and previews).
     pub skip_search: bool,
-    /// Thread pages per search index part. Pagefind keeps a whole index in memory
-    /// while building it (about 270 KB per RPG Maker thread page), so big forums
-    /// are indexed in parts that the search page merges again.
+    /// Thread pages indexed at a time. Pagefind keeps a whole index in memory while
+    /// building it (about 270 KB per RPG Maker thread page), so big forums are indexed
+    /// in parts that `search_merge` joins into one index.
     pub search_chunk: usize,
     /// Public address of the site, scheme and host only (e.g. `https://thecodelair.com`).
     /// Enables canonical links, structured data for search engines and `sitemap.xml`.
@@ -1293,12 +1294,12 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
     b.build_forums()?;
     b.build_threads()?;
     b.build_members()?;
-    // Search index parts: `pagefind/` plus `pagefind-1/`, `pagefind-2/`, ... for big archives.
-    let search_files = if opts.skip_search { Vec::new() } else { thread_page_files(&opts.out_dir)? };
-    let chunk = opts.search_chunk.max(1);
-    let parts = search_files.len().div_ceil(chunk).max(1);
-    let extra_bundles: Vec<String> = (1..parts).map(|i| format!("{}/", bundle_dir(i))).collect();
-    let ctx = context! { site => v(b.site()), crumbs => v(Vec::<Crumb>::new()), extra_bundles => v(extra_bundles.join(" ")) };
+    let mut search_hash = String::new();
+    if !opts.skip_search {
+        let files = thread_page_files(&opts.out_dir)?;
+        (b.report.search_pages_indexed, search_hash) = build_search_index(&opts.out_dir, &files, opts.search_chunk)?;
+    }
+    let ctx = context! { site => v(b.site()), crumbs => v(Vec::<Crumb>::new()), search_hash => v(search_hash) };
     b.render("search.html", "search", ctx, PageMeta { noindex: true, ..Default::default() })?;
     let ctx = context! { site => v(b.site()), crumbs => v(Vec::<Crumb>::new()) };
     b.render("settings.html", "settings", ctx, PageMeta { noindex: true, ..Default::default() })?;
@@ -1308,9 +1309,6 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
     fs::write(assets.join("style.css"), include_str!("../templates/style.css"))?;
     fs::write(assets.join("favicon.svg"), include_str!("../templates/favicon.svg"))?;
 
-    if !opts.skip_search {
-        b.report.search_pages_indexed = build_search_index(&opts.out_dir, &search_files, chunk)?;
-    }
     if let Some(public) = &opts.public_url {
         b.report.sitemap_urls = write_sitemaps(&opts.out_dir, public, &opts.base, &b.sitemap)?;
     }
@@ -1347,10 +1345,6 @@ fn write_sitemaps(out: &Path, public: &str, base: &str, entries: &[(String, Opti
     Ok(entries.len())
 }
 
-fn bundle_dir(part: usize) -> String {
-    if part == 0 { "pagefind".to_string() } else { format!("pagefind-{part}") }
-}
-
 /// Every generated thread page (`threads/**/index.html`), in a stable order.
 fn thread_page_files(out: &Path) -> Result<Vec<PathBuf>> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) -> Result<()> {
@@ -1375,6 +1369,8 @@ fn thread_page_files(out: &Path) -> Result<Vec<PathBuf>> {
 
 /// Temporary folder (inside the site being built) with one search index part's pages.
 const STAGING: &str = ".search-part";
+/// Temporary folder with the finished index parts, until they are merged.
+const PARTS: &str = ".search-parts";
 
 /// Fill `dir` with `pages` under their own relative paths: hard links, or copies where the
 /// file system has none.
@@ -1392,84 +1388,97 @@ fn stage(out: &Path, pages: &[PathBuf], dir: &Path) -> Result<()> {
     })
 }
 
-/// Index thread pages with Pagefind, `chunk` pages per index part, one part at a
-/// time so memory is released in between. Returns the number of pages added.
-fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<usize> {
+/// Index thread pages with Pagefind, `chunk` pages at a time so memory is released in
+/// between, then merge the parts into one index in `pagefind/`. Returns the number of pages
+/// added and the name of the finished page list.
+fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<(usize, String)> {
     use pagefind::api::PagefindIndex;
     use pagefind::options::PagefindServiceConfig;
 
-    // Parts from an earlier, bigger build would otherwise linger and be merged.
+    // Left by an earlier build (before Dec 2026 the site itself had parts: `pagefind-N/`).
     for entry in fs::read_dir(out)? {
         let p = entry?.path();
         let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if p.is_dir() && (name == "pagefind" || name.starts_with("pagefind-")) {
+        if p.is_dir() && (name == "pagefind" || name.starts_with("pagefind-") || name == PARTS) {
             fs::remove_dir_all(&p)?;
         }
     }
 
+    // Only pages with saved posts are marked for the index. Pagefind would skip the others too,
+    // except in a part without a single marked page: there it takes every page, menus and all.
+    let marked: Vec<Option<&PathBuf>> = files
+        .par_iter()
+        .map(|f| Ok(fs::read_to_string(f)?.contains("data-pagefind-body").then_some(f)))
+        .collect::<Result<_>>()?;
+    let marked: Vec<PathBuf> = marked.into_iter().flatten().cloned().collect();
+
     let rt = tokio::runtime::Runtime::new()?;
-    let mut total = 0;
-    for (part, pages) in files.chunks(chunk.max(1)).enumerate() {
-        total += rt.block_on(async {
+    let mut parts = Vec::new();
+    // At least one part, for Pagefind's scripts: an archive without posts still has a search page.
+    let chunks: Vec<&[PathBuf]> = if marked.is_empty() { vec![&[]] } else { marked.chunks(chunk.max(1)).collect() };
+    for pages in chunks {
+        let part = out.join(PARTS).join(parts.len().to_string());
+        rt.block_on(async {
             let config = PagefindServiceConfig::builder().force_language("en".to_string()).build();
             let mut index = PagefindIndex::new(Some(config))?;
             // Pagefind reads a folder on all cores; pages added one by one are compared with
             // every page before them. So each part gets a temporary folder of links to its pages.
             let staging = out.join(STAGING);
             stage(out, pages, &staging)?;
+            fs::create_dir_all(&staging)?;
             index.add_directory(staging.to_string_lossy().to_string(), None).await?;
             fs::remove_dir_all(&staging)?;
-            index.write_files(Some(out.join(bundle_dir(part)).to_string_lossy().to_string())).await?;
-            anyhow::Ok(pages.len())
+            index.write_files(Some(part.to_string_lossy().to_string())).await?;
+            anyhow::Ok(())
         })?;
+        parts.push(part);
     }
-    // Every part's pagefind.js: drop Pagefind's "shorter word" fallback hits.
-    for part in 0..files.chunks(chunk.max(1)).len() {
-        let js_path = out.join(bundle_dir(part)).join("pagefind.js");
-        if let Ok(js) = fs::read_to_string(&js_path) {
-            match only_real_matches(&js) {
-                Some(fixed) => fs::write(&js_path, fixed)?,
-                None => eprintln!("warning: {} not patched (Pagefind changed?): nonsense searches show results", js_path.display()),
-            }
-        }
-    }
-    // The search page loads the UI from the first part only.
-    let ui = out.join("pagefind").join("pagefind-ui.js");
-    if ui.exists() {
-        let js = fs::read_to_string(&ui)?;
-        match parallel_merge_ui(&js) {
-            Some(fixed) => fs::write(&ui, fixed)?,
-            None => eprintln!("warning: pagefind-ui.js not patched (Pagefind changed?): search parts load one by one"),
-        }
-    }
-    Ok(total)
+    let dir = out.join("pagefind");
+    let hash = merge_parts(&parts, &dir)?;
+    fs::remove_dir_all(out.join(PARTS))?;
+
+    patch(&dir.join("pagefind.js"), "searches are slower and nonsense searches show results", |js| lighten_searches(&patch_loader(js)?))?;
+    patch(&dir.join("pagefind-worker.js"), "searches are slower", patch_loader)?;
+    Ok((marked.len(), hash))
 }
 
-/// When no indexed word starts with a search term, Pagefind 1.6 searches for the longest
-/// indexed word the term *starts with* instead ("yanfly" -> "ya", "zzzqqq" -> "zzz"), so
-/// nonsense finds unrelated pages. This wraps `search`/`debouncedSearch` in pagefind.js:
-/// if, in the best result, a term (3+ letters) only matched a word much shorter than itself
-/// (under 60% of it), the search counts as "no results". Returns None if the code isn't found.
-fn only_real_matches(js: &str) -> Option<String> {
+/// Change one of Pagefind's scripts; if Pagefind's code changed, leave it and say what is lost.
+fn patch(file: &Path, lost: &str, change: impl Fn(&str) -> Option<String>) -> Result<()> {
+    match change(&fs::read_to_string(file)?) {
+        Some(fixed) => fs::write(file, fixed)?,
+        None => eprintln!("warning: {} not patched (Pagefind changed?): {lost}", file.display()),
+    }
+    Ok(())
+}
+
+/// Three changes to `search`/`debouncedSearch`/`preload` in pagefind.js:
+/// * Only real matches: when no indexed word starts with a search term, Pagefind 1.6 searches
+///   for the longest indexed word the term *starts with* instead ("yanfly" -> "ya", "zzzqqq" ->
+///   "zzz"), so nonsense finds unrelated pages. If, in the best result, a term (3+ letters) only
+///   matched a word much shorter than itself (under 60% of it), it counts as "no results"
+///   ("working" may match "work": 4+ letters and at most three fewer is fine).
+/// * That check needs the best result's text; the other four the page shows first are fetched
+///   along with it instead of after it.
+/// * "how to reset the iphone": the most common words have by far the largest lists and hardly
+///   change the order of the results, so they are left out next to two or more other words.
+///   Exact searches ("in quotes") keep every word.
+///
+/// Returns None if the code isn't found.
+fn lighten_searches(js: &str) -> Option<String> {
     const OLD_S: &str = r#"var search=async(term,options2)=>{init_pagefind();return await pagefind.search(term,options2);};"#;
     const OLD_D: &str = r#"var debouncedSearch=async(term,options2,debounceTimeoutMs=300)=>{init_pagefind();return await pagefind.debouncedSearch(term,options2,debounceTimeoutMs);};"#;
-    const HELPER: &str = r#"var __faNorm=(w)=>String(w||'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');var __faOnlyReal=async(term,r)=>{if(!r||!r.results||!r.results.length)return r;const terms=String(term||'').split(/\s+/).map(__faNorm).filter(t=>t.length>=3);if(!terms.length)return r;let d;try{d=await r.results[0].data();}catch(e){return r;}const words=String(d.content||'').split(/\s+/);const hit=(d.locations||[]).map(i=>__faNorm(words[i]));const real=(t)=>{const p=t.slice(0,Math.max(3,Math.ceil(t.length*0.6)));return hit.some(w=>w.startsWith(p)||(w.length>=p.length&&t.startsWith(w)));};if(terms.every(real))return r;return{...r,results:[],unfilteredResultCount:0};};"#;
-    const NEW_S: &str = r#"var search=async(term,options2)=>{init_pagefind();return await __faOnlyReal(term,await pagefind.search(term,options2));};"#;
-    const NEW_D: &str = r#"var debouncedSearch=async(term,options2,debounceTimeoutMs=300)=>{init_pagefind();return await __faOnlyReal(term,await pagefind.debouncedSearch(term,options2,debounceTimeoutMs));};"#;
-    if js.contains("__faOnlyReal") {
-        return Some(js.to_string());
-    }
-    (js.matches(OLD_S).count() == 1 && js.matches(OLD_D).count() == 1)
-        .then(|| js.replacen(OLD_S, &format!("{HELPER}{NEW_S}"), 1).replacen(OLD_D, NEW_D, 1))
-}
-
-/// Pagefind's search box joins the extra index parts one after another, each waiting for
-/// the one before; RPG Maker has 15 parts. Joined all at once, a first search is ~40%
-/// faster (RPG Maker, 4G: 7.6 s -> 5.4 s). Returns None if the code isn't found.
-fn parallel_merge_ui(js: &str) -> Option<String> {
-    const OLD: &str = r#"for(let L of f){if(!L.bundlePath)throw new Error("mergeIndex requires a bundlePath parameter");let w=L.bundlePath;delete L.bundlePath,await Q.mergeIndex(w,L)}"#;
-    const NEW: &str = r#"await Promise.all(f.map(L=>{if(!L.bundlePath)throw new Error("mergeIndex requires a bundlePath parameter");let w=L.bundlePath;delete L.bundlePath;return Q.mergeIndex(w,L)}));"#;
-    (js.matches(OLD).count() == 1).then(|| js.replacen(OLD, NEW, 1))
+    const OLD_P: &str = r#"var preload=async(term,options2)=>{init_pagefind();return await pagefind.preload(term,options2);};"#;
+    const HELPER: &str = r#"var __faNorm=(w)=>String(w||'').toLowerCase().replace(/[^\p{L}\p{N}]/gu,'');var __faOnlyReal=async(term,r)=>{if(!r||!r.results||!r.results.length)return r;r.results.slice(1,5).forEach(x=>x.data().catch(()=>{}));const terms=String(term||'').split(/\s+/).map(__faNorm).filter(t=>t.length>=3);if(!terms.length)return r;let d;try{d=await r.results[0].data();}catch(e){return r;}const words=String(d.content||'').split(/\s+/);const hit=(d.locations||[]).map(i=>__faNorm(words[i]));const real=(t)=>{const p=t.slice(0,Math.max(3,Math.ceil(t.length*0.6)));return hit.some(w=>w.startsWith(p)||(t.startsWith(w)&&(w.length>=p.length||(w.length>3&&t.length-w.length<4))));};if(terms.every(real))return r;return{...r,results:[],unfilteredResultCount:0};};var __faLight=(term)=>{if(typeof term!=='string'||term.includes('"'))return term;const keep=term.split(/\s+/).filter(w=>w&&!__faCommon.has(w.toLowerCase()));return keep.length>1?keep.join(' '):term;};"#;
+    const NEW_S: &str = r#"var search=async(term,options2)=>{init_pagefind();term=__faLight(term);return await __faOnlyReal(term,await pagefind.search(term,options2));};"#;
+    const NEW_D: &str = r#"var debouncedSearch=async(term,options2,debounceTimeoutMs=300)=>{init_pagefind();term=__faLight(term);return await __faOnlyReal(term,await pagefind.debouncedSearch(term,options2,debounceTimeoutMs));};"#;
+    const NEW_P: &str = r#"var preload=async(term,options2)=>{init_pagefind();return await pagefind.preload(__faLight(term),options2);};"#;
+    // The same for `createInstance`, which the search across all archives uses.
+    const OLD_I: &str = r#"search:(term,options2={})=>wrapper.search(term,options2),"#;
+    const NEW_I: &str = r#"search:async(term,options2={})=>{term=__faLight(term);return await __faOnlyReal(term,await wrapper.search(term,options2));},"#;
+    let common = format!("var __faCommon=new Set({});", serde_json::to_string(COMMON_WORDS.as_slice()).ok()?);
+    [OLD_S, OLD_D, OLD_P, OLD_I].iter().all(|s| js.matches(s).count() == 1).then(|| {
+        js.replacen(OLD_S, &format!("{common}{HELPER}{NEW_S}"), 1).replacen(OLD_D, NEW_D, 1).replacen(OLD_P, NEW_P, 1).replacen(OLD_I, NEW_I, 1)
+    })
 }
 
 #[cfg(test)]
@@ -1492,25 +1501,32 @@ mod tests {
     }
 
     #[test]
-    fn search_parts_are_joined_at_once() {
+    fn search_index_is_one_folder_with_patched_scripts() {
         let dir = std::env::temp_dir().join(format!("fa-ui-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut files = Vec::new();
-        for t in 1..=2 {
+        for t in 1..=3 {
             let d = dir.join(format!("threads/{t}"));
             fs::create_dir_all(&d).unwrap();
             let f = d.join("index.html");
             fs::write(&f, format!("<html lang=en><body><article data-pagefind-body><h1>Thread {t}</h1><p>battle system</p></article></body></html>")).unwrap();
             files.push(f);
         }
-        assert_eq!(build_search_index(&dir, &files, 1).unwrap(), 2);
-        let js = fs::read_to_string(dir.join("pagefind/pagefind-ui.js")).unwrap();
-        assert!(js.contains("await Promise.all(f.map(L=>"), "the Pagefind UI patch no longer applies");
-        for b in ["pagefind", "pagefind-1"] {
-            let pf = fs::read_to_string(dir.join(b).join("pagefind.js")).unwrap();
-            assert!(pf.contains("__faOnlyReal(term,await pagefind.search("), "the pagefind.js patch no longer applies ({b})");
+        let (pages, hash) = build_search_index(&dir, &files, 1).unwrap();
+        assert_eq!(pages, 3);
+        for ext in ["fa_meta", "pf_meta"] {
+            assert!(dir.join(format!("pagefind/pagefind.{hash}.{ext}")).is_file());
         }
-        assert!(dir.join("pagefind-1").is_dir());
+        let read = |f: &str| fs::read_to_string(dir.join("pagefind").join(f)).unwrap();
+        assert!(read("pagefind-entry.json").contains(&hash));
+        let js = read("pagefind.js");
+        for part in ["__faOnlyReal(term,await pagefind.search(", "pagefind.preload(__faLight(term)", "this.__faMeta(", "this.__faFilter(JSON.parse(result)", ".fa_meta", "this.__faWasm(language)", "await wrapper.search(term,options2));}"] {
+            assert!(js.contains(part), "a pagefind.js patch no longer applies: {part}");
+        }
+        assert!(read("pagefind-worker.js").contains("this.__faMeta("), "the pagefind-worker.js patch no longer applies");
+        for gone in ["pagefind-1", STAGING, PARTS] {
+            assert!(!dir.join(gone).exists());
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

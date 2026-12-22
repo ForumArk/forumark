@@ -3,20 +3,27 @@
 {% block main %}
 <h1>Search</h1>
 <link href="{{ site.base }}pagefind/pagefind-ui.css" rel="stylesheet">
+{# What the first search needs, fetched right away and at the same time. On its own, Pagefind
+   waits for someone to type and then asks for these one after another. #}
+{% if search_hash %}<link rel="modulepreload" href="{{ site.base }}pagefind/pagefind.js">
+{% for f in ["pagefind-worker.js", "wasm.en.pagefind", "pagefind." ~ search_hash ~ ".fa_meta"] %}<link rel="preload" as="fetch" crossorigin href="{{ site.base }}pagefind/{{ f }}">
+{% endfor %}{% endif %}<div id="search" data-base="{{ site.base }}" data-extra="" data-index="{{ search_hash }}"></div>
 <script src="{{ site.base }}pagefind/pagefind-ui.js"></script>
-<div id="search" data-base="{{ site.base }}" data-extra="{{ extra_bundles }}"></div>
 <script>
+import(document.getElementById('search').dataset.base + 'pagefind/pagefind.js').then(p => p.init()).catch(() => {});
 window.addEventListener('DOMContentLoaded', () => {
   // The base path is read from an attribute: the template engine escapes '/' inside scripts.
   const box = document.getElementById('search');
   const base = box.dataset.base;
-  // Big archives are indexed in parts (pagefind-1/, pagefind-2/, ...): search them all.
-  const extra = (box.dataset.extra || '').split(' ').filter(Boolean)
-    .map(p => ({ bundlePath: base + p, baseUrl: base }));
-  new PagefindUI({ element: "#search", showSubResults: true, showImages: false,
-    bundlePath: base + "pagefind/", baseUrl: base, mergeIndex: extra });
   const q = new URLSearchParams(location.search).get('q');
-  if (q) { const i = document.querySelector('#search input'); if (i) { i.value = q; i.dispatchEvent(new Event('input')); } }
+  // The wait after the last key press is for typing; a search from the address starts at once.
+  const ui = new PagefindUI({ element: "#search", showSubResults: true, showImages: false,
+    bundlePath: base + "pagefind/", baseUrl: base, debounceTimeoutMs: q ? 0 : 300 });
+  if (q) {
+    const i = document.querySelector('#search input');
+    if (i) { i.value = q; i.dispatchEvent(new Event('input')); }
+    setTimeout(() => ui._pfs?.$$set?.({ debounce_timeout_ms: 300 }), 50);
+  }
 });
 </script>
 <noscript><p>Search needs JavaScript. You can still browse every board from the front page.</p></noscript>
