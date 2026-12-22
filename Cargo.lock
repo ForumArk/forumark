@@ -1050,6 +1050,7 @@ dependencies = [
  "flate2",
  "minijinja",
  "pagefind",
+ "rayon",
  "reqwest",
  "rusqlite",
  "scraper",

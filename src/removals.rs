@@ -233,9 +233,9 @@ pub struct Applied<'c> {
 }
 
 impl Applied<'_> {
-    /// Replace removed and anonymized members' names in quote attributions and mentions.
-    pub fn scrub(&self, html: &str) -> String {
-        scrub_names(html, &self.names)
+    /// Names of removed and anonymized members, for [`scrub_names`].
+    pub fn names(&self) -> &[String] {
+        &self.names
     }
 }
 
@@ -252,6 +252,7 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// Replace the given names in quote attributions and mentions by "a former member".
 pub fn scrub_names(html: &str, names: &[String]) -> String {
     let mut out = html.to_string();
     for raw in names {
