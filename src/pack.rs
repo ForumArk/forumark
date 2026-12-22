@@ -49,6 +49,12 @@ fn etag(data: &[u8]) -> String {
     format!("\"{h:016x}-{:x}\"", data.len())
 }
 
+/// The first 10 digits of a file's ETag, for `file.css?v=…` links: a web server that knows the
+/// pack can tell that such an address always means these exact bytes.
+pub fn content_version(data: &[u8]) -> String {
+    etag(data)[1..11].to_string()
+}
+
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     for entry in fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
