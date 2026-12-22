@@ -312,7 +312,7 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
             let r = &data.report;
-            println!("read {} categories, {} discussions, {} replies", r.categories, r.discussions, r.comments);
+            println!("read {} categories, {} discussions, {} replies, {} polls; left out {} \"moved\" signposts", r.categories, r.discussions, r.comments, r.polls, r.moved);
             println!("imported {threads} discussion(s) as {pages} page(s) with {posts} posts");
             println!("discussions with replies missing: {} ({} replies); replies without their discussion: {}", r.incomplete, r.missing_replies, r.orphans);
             for (c, n) in &r.other_communities {
