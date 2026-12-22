@@ -8,6 +8,11 @@ use forumark::model::{Capture, Page};
 use forumark::parse::{Software, parse_page};
 use forumark::store::Store;
 
+/// Building the search index makes hundreds of millions of tiny allocations; the system
+/// allocator spends nearly half its time on them.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(name = "forumark", version, about = "Forum Ark: preserve forums as searchable static sites")]
 struct Cli {
@@ -53,6 +58,23 @@ enum Cmd {
         #[arg(long)]
         origin: String,
         /// When the backup was made, as YYYYMMDDhhmmss.
+        #[arg(long)]
+        captured_at: String,
+    },
+    /// Import a Vanilla forum collected through its public API: JSON (one record or list per
+    /// line, or whole files) or SQLite files with categories, discussions and comments.
+    ImportVanillaApi {
+        /// Files or folders of the collection.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// The forum's address, e.g. https://forums.elderscrollsonline.com
+        #[arg(long)]
+        origin: String,
+        /// Community (language) to import, as in the addresses: `en` for /en/discussion/...
+        /// Leave out for forums without such a folder.
+        #[arg(long, default_value = "")]
+        community: String,
+        /// When the collection was made, as YYYYMMDDhhmmss.
         #[arg(long)]
         captured_at: String,
     },
@@ -263,6 +285,40 @@ fn main() -> Result<()> {
                 Ok(())
             })?;
             println!("imported {threads} topic(s) as {pages} page(s); skipped {skipped}");
+        }
+        Cmd::ImportVanillaApi { paths, origin, community, captured_at } => {
+            anyhow::ensure!(captured_at.len() == 14 && captured_at.bytes().all(|b| b.is_ascii_digit()), "--captured-at must be YYYYMMDDhhmmss");
+            let origin = origin.trim_end_matches('/').to_string();
+            let mut store = Store::open(&cli.db)?;
+            let mut staging = cli.db.clone().into_os_string();
+            staging.push(".staging");
+            let mut data = forumark::vanilla_api::Collection::new(staging.as_ref())?;
+            for p in &paths {
+                data.read(p)?;
+            }
+            let (mut threads, mut pages, mut posts) = (0u64, 0u64, 0u64);
+            data.for_each_thread(community.trim_matches('/'), |tps| {
+                for tp in tps {
+                    let url = if tp.page > 1 { format!("{origin}{}/p{}", tp.path, tp.page) } else { format!("{origin}{}", tp.path) };
+                    let cap = Capture { url, captured_at: captured_at.clone(), source: "vanilla-api".into() };
+                    pages += 1;
+                    posts += tp.posts.len() as u64;
+                    store.save(&Page::Thread(tp), &cap)?;
+                }
+                threads += 1;
+                if threads % 10_000 == 0 {
+                    eprintln!("{threads} discussions, {pages} pages, {posts} posts");
+                }
+                Ok(())
+            })?;
+            let r = &data.report;
+            println!("read {} categories, {} discussions, {} replies", r.categories, r.discussions, r.comments);
+            println!("imported {threads} discussion(s) as {pages} page(s) with {posts} posts");
+            println!("discussions with replies missing: {} ({} replies); replies without their discussion: {}", r.incomplete, r.missing_replies, r.orphans);
+            for (c, n) in &r.other_communities {
+                println!("left out: {n} discussion(s) in community {c:?}");
+            }
+            println!("other records: {}; unreadable: {}; without post text: {}", r.other, r.unreadable, r.no_body);
         }
         Cmd::ImportHtml { files, url, captured_at, software } => {
             anyhow::ensure!(url.is_none() || files.len() == 1, "--url can only be used with one file");

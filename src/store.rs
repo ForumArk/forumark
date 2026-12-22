@@ -12,6 +12,9 @@ use crate::model::{Capture, Forum, ForumPage, Page, ThreadPage};
 
 const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
+-- With WAL this can lose the last pages in a power cut, but never damages the database;
+-- the import then simply continues a little earlier.
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS forums (
@@ -105,7 +108,8 @@ impl Store {
             Page::Thread(_) => "thread",
             Page::Forum(_) => "forum",
         };
-        tx.execute(
+        run(
+            &tx,
             "INSERT OR IGNORE INTO captures (url, captured_at, source, kind) VALUES (?1, ?2, ?3, ?4)",
             params![cap.url, cap.captured_at, cap.source, kind],
         )?;
@@ -144,6 +148,12 @@ impl Store {
     }
 }
 
+/// Run one statement, keeping it prepared for the next page: imports save millions of posts.
+fn run(tx: &rusqlite::Transaction, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+    tx.prepare_cached(sql)?.execute(params)?;
+    Ok(())
+}
+
 /// Insert or update a forum chain (outermost first), linking each to its parent.
 fn save_forum_chain(tx: &rusqlite::Transaction, chain: &[Forum], cap: &Capture) -> Result<Option<i64>> {
     let mut parent: Option<i64> = None;
@@ -155,7 +165,7 @@ fn save_forum_chain(tx: &rusqlite::Transaction, chain: &[Forum], cap: &Capture) 
 }
 
 fn upsert_forum(tx: &rusqlite::Transaction, f: &Forum, parent: Option<i64>, cap: &Capture) -> Result<()> {
-    tx.execute(
+    run(tx, 
         "INSERT INTO forums (id, title, path, parent_id, captured_at) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET
             title = CASE WHEN excluded.captured_at >= forums.captured_at THEN excluded.title ELSE forums.title END,
@@ -171,7 +181,7 @@ fn upsert_forum(tx: &rusqlite::Transaction, f: &Forum, parent: Option<i64>, cap:
 fn save_thread(tx: &rusqlite::Transaction, t: &ThreadPage, cap: &Capture) -> Result<()> {
     let forum_id = save_forum_chain(tx, &t.forums, cap)?;
     let first_author = if t.page == 1 { t.posts.first().map(|p| p.author.name.clone()) } else { None };
-    tx.execute(
+    run(tx, 
         "INSERT INTO threads (id, forum_id, title, path, author_name, total_pages, captured_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(id) DO UPDATE SET
@@ -186,18 +196,19 @@ fn save_thread(tx: &rusqlite::Transaction, t: &ThreadPage, cap: &Capture) -> Res
 
     for (pos, p) in t.posts.iter().enumerate() {
         if let Some(uid) = p.author.id {
-            tx.execute(
+            run(tx, 
                 "INSERT INTO users (id, name) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
                 params![uid, p.author.name],
             )?;
         }
         let existing: Option<String> = tx
-            .query_row("SELECT captured_at FROM posts WHERE id = ?1", [p.id], |r| r.get(0))
+            .prepare_cached("SELECT captured_at FROM posts WHERE id = ?1")?
+            .query_row([p.id], |r| r.get(0))
             .optional()?;
         if existing.as_deref().is_some_and(|old| old > cap.captured_at.as_str()) {
             continue; // a newer capture of this post is already stored
         }
-        tx.execute(
+        run(tx, 
             "INSERT OR REPLACE INTO posts
                (id, thread_id, page, position, author_id, author_name, posted_at, body_html, body_text, captured_at, source_url)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
@@ -206,9 +217,9 @@ fn save_thread(tx: &rusqlite::Transaction, t: &ThreadPage, cap: &Capture) -> Res
                 p.body_html, p.body_text, cap.captured_at, cap.url
             ],
         )?;
-        tx.execute("DELETE FROM attachments WHERE post_id = ?1", [p.id])?;
+        run(tx, "DELETE FROM attachments WHERE post_id = ?1", [p.id])?;
         for a in &p.attachments {
-            tx.execute(
+            run(tx, 
                 "INSERT OR IGNORE INTO attachments (post_id, att_id, filename, path) VALUES (?1, ?2, ?3, ?4)",
                 params![p.id, a.id, a.filename, a.path],
             )?;
@@ -223,7 +234,7 @@ fn save_forum_page(tx: &rusqlite::Transaction, f: &ForumPage, cap: &Capture) -> 
     let forum_id = save_forum_chain(tx, &chain, cap)?;
     for t in &f.threads {
         // Listing pages only give a summary: never overwrite data from a thread page.
-        tx.execute(
+        run(tx, 
             "INSERT INTO threads (id, forum_id, title, path, author_name, total_pages, captured_at)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, '')
              ON CONFLICT(id) DO UPDATE SET
