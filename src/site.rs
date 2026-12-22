@@ -14,7 +14,7 @@
 //! pagefind/, pagefind-N/          search index parts + UI
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -425,7 +425,7 @@ fn escape_html(s: &str) -> String {
 /// The about text is written by the archive's owner, but still goes through a strict
 /// sanitizer: headings, paragraphs, lists, emphasis and links only.
 fn about_html(text: &str) -> String {
-    let tags: std::collections::HashSet<&str> =
+    let tags: HashSet<&str> =
         ["h2", "h3", "p", "ul", "ol", "li", "a", "strong", "em", "br", "blockquote"].into_iter().collect();
     ammonia::Builder::default()
         .tags(tags)
@@ -737,6 +737,7 @@ impl<'a> Builder<'a> {
         let mut out = Vec::new();
         for row in rows {
             let (id, title, forum_id, total_pages, posts, pages_kept) = row?;
+            let total_pages = self.pages_of(id).map_or(total_pages, i64::from);
             if posts < 10 {
                 break;
             }
@@ -839,6 +840,11 @@ impl<'a> Builder<'a> {
         Ok(())
     }
 
+    /// How many pages a thread gets (see `emptied_pages` for why that can be fewer than it once had).
+    fn pages_of(&self, thread: i64) -> Option<u32> {
+        self.links.known.as_ref()?.threads.get(&thread).copied()
+    }
+
     fn build_threads(&mut self) -> Result<()> {
         let threads: Vec<(i64, String, String, Option<i64>, u32)> = self
             .conn
@@ -860,6 +866,7 @@ impl<'a> Builder<'a> {
         let mut batch: Vec<RawThread> = Vec::new();
         let mut waiting = 0;
         for (id, title, path, forum_id, total_pages) in threads {
+            let total_pages = self.pages_of(id).unwrap_or(total_pages);
             let attachments = att_stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
             let posts: Vec<PostRow> = posts_stmt
                 .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
@@ -1217,6 +1224,27 @@ impl<'a> Builder<'a> {
 }
 
 /// Build the whole site from the archive database.
+/// Thread pages that were read but hold no posts now. A forum that later put more posts on a
+/// page moved the last ones forward: a newer copy of page 1 then has everything, and the old
+/// last page isn't "not preserved", it no longer exists.
+fn emptied_pages(conn: &Connection) -> Result<HashSet<(i64, u32)>> {
+    let mut out = HashSet::new();
+    if conn.query_row("SELECT count(*) FROM sqlite_master WHERE name = 'wayback_queue'", [], |r| r.get::<_, i64>(0))? == 0 {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare("SELECT key FROM wayback_queue WHERE status = 'ok' AND key LIKE '/threads/%/page-%'")?;
+    let mut rows = stmt.query([])?;
+    while let Some(r) = rows.next()? {
+        let key = r.get_ref(0)?.as_str()?;
+        if let Some((id, page)) = key["/threads/".len()..].split_once("/page-") {
+            if let (Ok(id), Ok(page)) = (id.parse(), page.parse()) {
+                out.insert((id, page));
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
     anyhow::ensure!(opts.base.starts_with('/') && opts.base.ends_with('/'), "--base must start and end with '/'");
     let conn = store.conn();
@@ -1237,14 +1265,16 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
     // Everything we will build a page for, so links inside posts can tell
     // archived pages from ones that only the Wayback Machine might have.
     let mut known = KnownPages::default();
+    let emptied = emptied_pages(conn)?;
     for row in conn
-        .prepare(
-            "SELECT t.id, MAX(t.total_pages, MAX(p.page)) FROM threads t JOIN posts p ON p.thread_id = t.id GROUP BY t.id",
-        )?
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .prepare("SELECT t.id, t.total_pages, MAX(p.page) FROM threads t JOIN posts p ON p.thread_id = t.id GROUP BY t.id")?
+        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?, r.get::<_, u32>(2)?)))?
     {
-        let (id, pages) = row?;
-        known.threads.insert(id, pages.max(1) as u32);
+        let (id, mut pages, with_posts) = row?;
+        while pages > with_posts && emptied.contains(&(id, pages)) {
+            pages -= 1;
+        }
+        known.threads.insert(id, pages.max(with_posts).max(1));
     }
     known.forums = forums.values().map(|f| (f.id, f.route())).collect();
     for row in conn.prepare("SELECT id FROM users")?.query_map([], |r| r.get::<_, i64>(0))? {
