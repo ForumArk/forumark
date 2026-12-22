@@ -29,27 +29,4 @@
 {{ m.pager(pager) }}
 <p class="source" data-pagefind-ignore>Original thread: {{ thread.original }} (<a href="https://web.archive.org/web/2/{{ thread.original }}" rel="nofollow">Wayback Machine copy</a>)</p>
 </article>
-<script>
-// Images come from the Wayback Machine and often take 5-20 s. Until one arrives it shows a
-// "loading" box (CSS); one that was never saved becomes a short note with a Wayback link.
-(function () {
-  document.documentElement.classList.add('img-js');
-  function ok(img) { img.classList.add('img-ok'); }
-  function missing(img) {
-    var src = img.getAttribute('src') || '';
-    var orig = src.replace(/^https:\/\/web\.archive\.org\/web\/[0-9]*im_\//, '');
-    var a = document.createElement('a');
-    a.className = 'img-missing'; a.rel = 'nofollow';
-    a.href = orig === src ? src : 'https://web.archive.org/web/2/' + orig;
-    var alt = (img.alt || '').replace(/[\u200b\[\]]/g, '').trim();
-    a.textContent = 'Image not preserved' + (alt && alt.length < 80 && !/^(image|img|photo|picture|attach(ed)? ?image|attachment)$/i.test(alt) ? ': ' + alt : '');
-    img.replaceWith(a);
-  }
-  document.querySelectorAll('.post-body img').forEach(function (img) {
-    if (img.complete) { if (img.naturalWidth) ok(img); else if (img.getAttribute('src')) missing(img); return; }
-    img.addEventListener('load', function () { ok(img); }, { once: true });
-    img.addEventListener('error', function () { missing(img); }, { once: true });
-  });
-})();
-</script>
 {% endblock %}

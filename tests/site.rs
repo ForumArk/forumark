@@ -83,7 +83,19 @@ fn builds_site_with_local_links_and_missing_pages() {
 
     let index = std::fs::read_to_string(out.path().join("index.html")).unwrap();
     assert!(index.contains("RPG Maker MZ") && index.contains(r#"href="/rm/forums/12/""#));
-    assert!(out.path().join("assets/style.css").exists());
+    // Stylesheet and script are shared files with their content hash in the link, the same one
+    // the pack uses as ETag; only the theme script (before first paint) is repeated per page.
+    let pack = out.path().with_extension("pack");
+    forumark::pack::pack_dir(out.path(), &pack).unwrap();
+    let conn = rusqlite::Connection::open(&pack).unwrap();
+    for (file, link) in [("assets/style.css", "href"), ("assets/page.js", "src")] {
+        let etag: String = conn.query_row("SELECT etag FROM files WHERE path = ?1", [file], |r| r.get(0)).unwrap();
+        let want = format!(r#"{link}="/rm/{file}?v={}""#, &etag[1..11]);
+        assert!(index.contains(&want) && forum.contains(&want), "{want}");
+    }
+    drop(conn);
+    std::fs::remove_file(&pack).unwrap();
+    assert!(!index.contains("pager-jump').forEach") && !index.contains("img-js"));
 
     // Collections: an overview, and one A–Z page per board (board 999 doesn't exist: skipped).
     assert!(index.contains(r#"href="/rm/plugins/""#) && index.contains("Plugins &amp; Scripts"));
