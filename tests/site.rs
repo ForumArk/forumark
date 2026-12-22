@@ -244,3 +244,22 @@ fn about_page_shows_text_and_numbers() {
     assert!(!out2.path().join("about").exists());
     assert!(!std::fs::read_to_string(out2.path().join("index.html")).unwrap().contains("/rm/about/"));
 }
+
+/// Page 5 was read long ago; since then the forum put more posts on a page and a newer copy
+/// moved its posts forward. Page 4 was never read.
+#[test]
+fn a_last_page_that_no_longer_exists_is_not_called_missing() {
+    let store = sample_store();
+    let pages = |n: i64| store.conn().execute("UPDATE threads SET total_pages = ?1 WHERE id = 4242", [n]).unwrap();
+    let missing = || {
+        let out = tempfile::tempdir().unwrap();
+        build(&store, &options(out.path())).unwrap().missing_thread_pages
+    };
+    let before = missing();
+    let n: i64 = store.conn().query_row("SELECT total_pages FROM threads WHERE id = 4242", [], |r| r.get(0)).unwrap();
+    pages(n + 2);
+    assert_eq!(missing(), before + 2);
+    store.conn().execute_batch("CREATE TABLE IF NOT EXISTS wayback_queue (key TEXT PRIMARY KEY, url TEXT, timestamp TEXT, status TEXT)").unwrap();
+    store.conn().execute("INSERT INTO wayback_queue VALUES (?1, '', '', 'ok')", [format!("/threads/4242/page-{}", n + 2)]).unwrap();
+    assert_eq!(missing(), before + 1);
+}
