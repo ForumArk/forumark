@@ -12,6 +12,7 @@ use std::borrow::Cow;
 pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
     if !html.contains("smilie") && !html.contains("Smilie") && !html.contains("/smiles/") && !html.contains("smiley") && !html.contains("Smileys/")
         && !html.contains("style_emoticons/") && !html.contains("bbc_emoticon") && !html.contains("html/emoticons/")
+        && !html.contains("class=\"emoji\"")
     {
         return Cow::Borrowed(html);
     }
@@ -36,7 +37,8 @@ pub fn smilies_to_emoji(html: &str) -> Cow<'_, str> {
             // which the archive doesn't have.
             let code = attr(tag, "alt").map(|a| unescape(&a)).unwrap_or_default();
             let title = attr(tag, "title").map(|a| unescape(&a)).filter(|t| !t.is_empty()).unwrap_or_else(|| code.clone());
-            match phpbb_emoji(&stem).or_else(|| emoji_for(&code)) {
+            let vanilla = if tag.contains("class=\"emoji\"") { vanilla_emoji(&stem) } else { None };
+            match vanilla.or_else(|| phpbb_emoji(&stem)).or_else(|| emoji_for(&code)) {
                 Some(e) => out.push_str(&format!(r#"<span class="smilie" title="{}">{e}</span>"#, escape(&title))),
                 None if !code.is_empty() => out.push_str(&format!(r#"<span class="smilie smilie-text">{}</span>"#, escape(&code))),
                 None => {}
@@ -115,12 +117,72 @@ fn phpbb_smilie(tag: &str) -> Option<String> {
         || tag.contains("class=\"smiley\"") || src.contains("/Smileys/")
         || src.contains("style_emoticons/") || tag.contains("bbc_emoticon")
         // IPB 1 kept them in `html/emoticons/` (still in old posts on upgraded boards).
-        || src.contains("html/emoticons/");
+        || src.contains("html/emoticons/")
+        // Vanilla: `/resources/emoji/smile.png` (hosted sites can use their own folder).
+        || (tag.contains("class=\"emoji\"") && src.contains("/emoji/"));
     if !is_smilie {
         return None;
     }
     let file = src.split(['?', '#']).next()?.rsplit('/').next()?;
     Some(file.rsplit_once('.').map_or(file, |x| x.0).to_ascii_lowercase())
+}
+
+/// Vanilla's emoji pictures, by name.
+fn vanilla_emoji(stem: &str) -> Option<&'static str> {
+    Some(match stem {
+        "smile" => "🙂",
+        "smiley" => "😃",
+        "lol" => "😄",
+        "joy" => "😂",
+        "sweat_smile" => "😅",
+        "blush" => "😊",
+        "relaxed" | "relieved" => "😌",
+        "innocent" => "😇",
+        "heart_eyes" => "😍",
+        "kiss" | "kissing_heart" => "😘",
+        "tongue" | "stuck_out_tongue" => "😛",
+        "stuck_out_tongue_winking_eye" => "😜",
+        "wink" => "😉",
+        "sunglasses" => "😎",
+        "neutral" | "neutral_face" => "😐",
+        "expressionless" => "😑",
+        "confused" => "😕",
+        "confounded" => "😖",
+        "worried" => "😟",
+        "frowning" => "🙁",
+        "disappointed" => "😞",
+        "cry" => "😢",
+        "sob" | "bawling" => "😭",
+        "scream" => "😱",
+        "fearful" => "😨",
+        "cold_sweat" => "😰",
+        "sweat" => "😓",
+        "open_mouth" => "😮",
+        "astonished" => "😲",
+        "flushed" => "😳",
+        "grimace" | "grimacing" => "😬",
+        "angry" => "😠",
+        "rage" => "😡",
+        "triumph" => "😤",
+        "naughty" | "smiling_imp" => "😈",
+        "imp" => "👿",
+        "tired_face" => "😫",
+        "weary" => "😩",
+        "sleeping" => "😴",
+        "sleepy" => "😪",
+        "mask" => "😷",
+        "dizzy" => "😵",
+        "skull" => "💀",
+        "heart" => "❤️",
+        "broken_heart" => "💔",
+        "star" => "⭐",
+        "warning" => "⚠️",
+        "pensive" => "😔",
+        "persevere" => "😣",
+        "+1" | "thumbsup" => "👍",
+        "-1" | "thumbsdown" => "👎",
+        _ => return None,
+    })
 }
 
 /// phpBB's and SMF's standard smilie sets, by image name.
@@ -419,6 +481,14 @@ mod tests {
         assert!(smilies_to_emoji(smf).contains("😃"));
         let other = r#"<img src="https://i.imgur.com/smiles/x.png"> <img class="smilie" alt=":x:" src="/data/attachments/smilies/x.png">"#;
         assert!(smilies_to_emoji(other).contains("<img"));
+    }
+
+    #[test]
+    fn vanilla_emoji_pictures() {
+        let h = r#"<img class="emoji" src="https://f.example/resources/emoji/heart.png" title="&lt;3" alt="&lt;3" height="20" loading="lazy"></img> <img class="emoji" src="/resources/emoji/trollface.png" title=":trollface:" alt=":trollface:" height="20">"#;
+        let out = smilies_to_emoji(h);
+        assert!(out.contains(r#"<span class="smilie" title="&lt;3">❤️</span>"#), "{out}");
+        assert!(out.contains(":trollface:</span>") && !out.contains("<img"), "{out}");
     }
 
     #[test]

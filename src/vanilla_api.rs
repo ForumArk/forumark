@@ -1,5 +1,5 @@
 //! Import a Vanilla forum collected through its public API (`/api/v2/categories`,
-//! `/discussions`, `/comments`), as fans do before a forum closes.
+//! `/discussions`, `/comments`, `/polls`), as fans do before a forum closes.
 //!
 //! The layout of the files doesn't matter: every record is recognised by its own fields.
 //! Read are JSON files (one record, a list, or one of either per line) and SQLite files (any
@@ -37,7 +37,10 @@ pub struct Report {
     pub categories: u64,
     pub discussions: u64,
     pub comments: u64,
-    /// JSON values that are none of the three.
+    pub polls: u64,
+    /// "Moved: ..." signposts to another discussion, left out.
+    pub moved: u64,
+    /// JSON values that are none of these.
     pub other: u64,
     /// Lines, cells or files that couldn't be read as JSON.
     pub unreadable: u64,
@@ -102,6 +105,7 @@ impl Collection {
                                        user_id INTEGER, user TEXT, body TEXT, replies INTEGER);
              CREATE TABLE comments (id INTEGER PRIMARY KEY, discussion INTEGER NOT NULL, date TEXT,
                                     user_id INTEGER, user TEXT, body TEXT);
+             CREATE TABLE polls (discussion INTEGER PRIMARY KEY, html TEXT NOT NULL);
              BEGIN;",
         )?;
         Ok(Self { db, db_path: staging.to_path_buf(), report: Report::default() })
@@ -199,6 +203,14 @@ impl Collection {
         if let Value::Array(list) = v {
             return list.into_iter().try_for_each(|x| self.add(x));
         }
+        if let (Some(_), Some(discussion), Some(html)) = (int(&v["pollID"]), int(&v["discussionID"]), poll_html(&v)) {
+            self.db.prepare_cached("INSERT OR REPLACE INTO polls VALUES (?1, ?2)")?.execute(params![discussion, html])?;
+            return Ok(());
+        }
+        if v["type"] == "redirect" {
+            self.report.moved += 1;
+            return Ok(());
+        }
         let (comment, discussion, category) = (int(&v["commentID"]), int(&v["discussionID"]), int(&v["categoryID"]));
         let user = || {
             let id = int(&v["insertUserID"]).or_else(|| int(&v["insertUser"]["userID"])).filter(|n| *n > 0);
@@ -245,6 +257,7 @@ impl Collection {
         self.report.categories = count("SELECT COUNT(*) FROM categories")?;
         self.report.discussions = count("SELECT COUNT(*) FROM discussions")?;
         self.report.comments = count("SELECT COUNT(*) FROM comments")?;
+        self.report.polls = count("SELECT COUNT(*) FROM polls")?;
         self.report.orphans = count("SELECT COUNT(*) FROM comments WHERE discussion NOT IN (SELECT id FROM discussions)")?;
 
         let categories: HashMap<i64, Category> = self
@@ -256,7 +269,8 @@ impl Collection {
             })?
             .collect::<rusqlite::Result<_>>()?;
 
-        let mut threads = self.db.prepare("SELECT id, category, title, url, date, user_id, user, body, replies FROM discussions ORDER BY id")?;
+        let mut threads = self.db.prepare("SELECT id, category, title, url, date, user_id, user, body || COALESCE(html, ''), replies
+               FROM discussions LEFT JOIN polls ON discussion = id ORDER BY id")?;
         let mut comments = self.db.prepare("SELECT id, date, user_id, user, body FROM comments WHERE discussion = ?1 ORDER BY date, id")?;
         let mut rows = threads.query([])?;
         while let Some(r) = rows.next()? {
@@ -286,6 +300,24 @@ impl Collection {
         }
         Ok(())
     }
+}
+
+/// A poll's choices and results, shown under the opening post. Who voted for what (the API
+/// lists that too) is left out on purpose.
+fn poll_html(v: &Value) -> Option<String> {
+    let mut options: Vec<&Value> = v["pollOption"].as_array()?.iter().collect();
+    options.sort_by_key(|o| int(&o["sort"]));
+    let votes = |o: &Value| int(&o["countVotes"]).unwrap_or(0).max(0);
+    let total: i64 = options.iter().map(|o| votes(o)).sum();
+    let count = |n: i64| if n == 1 { "1 vote".to_string() } else { format!("{n} votes") };
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut out = format!("<div class=\"poll\"><p><b>Poll: {}</b> ({})</p><ul>", esc(text(v, "name")), count(total));
+    for o in options {
+        let share = (votes(o) * 100).checked_div(total).unwrap_or(0);
+        out.push_str(&format!("<li>{}: {share}% ({})</li>", esc(&visible_text(Html::parse_fragment(text(o, "body")).root_element())), count(votes(o))));
+    }
+    out.push_str("</ul></div>");
+    Some(out)
 }
 
 const ZSTD: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -499,6 +531,23 @@ mod tests {
         );
         drop(c);
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn polls_shown_without_voters_and_moved_signposts_left_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Collection::new(&dir.path().join("staging.db")).unwrap();
+        let mut json = |s: &str| c.add(serde_json::from_str(s).unwrap()).unwrap();
+        json(&discussion(12, "en", 0));
+        json(r#"{"pollID":7,"name":"Which <class>?","discussionID":12,"categoryID":314,"pollOption":[
+            {"pollOptionID":2,"body":"Templar","sort":2,"countVotes":1,"votedUsers":[{"userID":5,"name":"secretvoter"}]},
+            {"pollOptionID":1,"body":"Sorcerer &amp; pets","sort":1,"countVotes":2,"votedUsers":[]}]}"#);
+        json(r#"{"discussionID":13,"type":"redirect","name":"Moved: x","body":"moved","categoryID":314,"url":"https://f.example/en/discussion/13/moved-x"}"#);
+        let all = threads(&mut c, "en");
+        assert_eq!((all.len(), c.report.polls, c.report.moved, c.report.other), (1, 1, 1, 0));
+        let p = &all[0][0].posts[0];
+        assert!(p.body_html.ends_with("<div class=\"poll\"><p><b>Poll: Which &lt;class&gt;?</b> (3 votes)</p><ul><li>Sorcerer &amp; pets: 66% (2 votes)</li><li>Templar: 33% (1 vote)</li></ul></div>"), "{}", p.body_html);
+        assert!(!p.body_html.contains("secretvoter"));
     }
 
     #[test]
