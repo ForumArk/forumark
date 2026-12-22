@@ -80,6 +80,16 @@ fn builds_site_with_local_links_and_missing_pages() {
     assert!(forum.contains(r#"href="/rm/threads/4242/""#));
     // Thread 4300 has no archived posts: it links to the Wayback Machine instead.
     assert!(forum.contains("https://web.archive.org/web/2/https://forums.example.com/threads/another-plugin.4300/"));
+    // ... and the list says so, only there.
+    assert_eq!(forum.matches(r#"class="not-saved""#).count(), forum.matches("<td>–</td>").count());
+    let row = |id: &str| forum.split("<tr>").find(|r| r.contains(id)).unwrap().to_string();
+    assert!(row("another-plugin.4300").contains("not saved") && !row("/threads/4242/").contains("not saved"));
+
+    // From a missing page there is a button to the next page that was saved, or the last one.
+    assert!(missing.contains(r#"<a href="/rm/threads/4242/page-2/">Next saved page: 2 ›</a>"#));
+    let after = std::fs::read_to_string(out.path().join("threads/4242/page-3/index.html")).unwrap();
+    assert!(after.contains(r#"<a href="/rm/threads/4242/page-2/">‹ Last saved page: 2</a>"#));
+    assert!(!page2.contains("saved page:"));
 
     let index = std::fs::read_to_string(out.path().join("index.html")).unwrap();
     assert!(index.contains("RPG Maker MZ") && index.contains(r#"href="/rm/forums/12/""#));
