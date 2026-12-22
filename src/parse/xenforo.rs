@@ -114,6 +114,15 @@ fn parse_thread(root: ElementRef, path: &str, url: &str) -> Option<ThreadPage> {
             }
         }
     }
+    // The "featured content" add-on lifts the opening post out of the list. Page 1 only:
+    // read from a later page it would be moved there.
+    if page == 1 {
+        if let Some(p) = first(root, ".thfeature_firstPost").and_then(parse_featured_post) {
+            if !posts.iter().any(|x| x.id == p.id) {
+                posts.insert(0, p);
+            }
+        }
+    }
 
     Some(ThreadPage { thread_id, title, path: thread_path, forums, page, total_pages, posts })
 }
@@ -176,6 +185,22 @@ fn parse_post_xf2(el: ElementRef) -> Option<Post> {
         id,
         author,
         posted_at,
+        body_html: body.inner_html().trim().to_string(),
+        body_text: text_of(body),
+        attachments: attachments(el, ".attachmentList li"),
+    })
+}
+
+/// The opening post of a featured thread: no post element, the id sits on the text box.
+fn parse_featured_post(el: ElementRef) -> Option<Post> {
+    let content = first(el, r#"[data-lb-id^="post-"]"#)?;
+    let id = content.value().attr("data-lb-id")?.strip_prefix("post-")?.parse().ok()?;
+    let body = first(content, ".message-body .bbWrapper")?;
+    Some(Post {
+        id,
+        author: user_from(el, None),
+        posted_at: first(el, ".thfeature_firstPost_header time.u-dt, time.u-dt")
+            .and_then(|t| t.value().attr("datetime").map(normalize_datetime).or_else(|| unix_attr(t))),
         body_html: body.inner_html().trim().to_string(),
         body_text: text_of(body),
         attachments: attachments(el, ".attachmentList li"),
@@ -355,6 +380,32 @@ mod tests {
         let ids: Vec<i64> = t.posts.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![10, 11]);
         assert_eq!(t.posts[0].body_text, "First");
+    }
+
+    #[test]
+    fn finds_the_opening_post_of_a_featured_thread() {
+        let page = |url: &str| {
+            let html = r#"<html><body><div class="block thfeature_firstPost"><div class="message">
+                <div class="thfeature_firstPost_header"><h1 class="p-title-value">Moon</h1>
+                  <a href="/members/ann.7/" class="username" data-user-id="7">Ann</a>
+                  <time class="u-dt" datetime="2019-10-03T16:49:00-0400">Oct 3, 2019</time></div>
+                <div class="message-userContent" data-lb-id="post-10"><article class="message-body">
+                  <div class="bbWrapper">Opening</div></article></div></div></div>
+                <article class="message message--post js-post" data-author="Bea" data-content="post-11">
+                  <article class="message-body"><div class="bbWrapper">Reply</div></article></article>
+                </body></html>"#;
+            match parse(html, url).unwrap() {
+                Some(Page::Thread(t)) => t,
+                _ => panic!("not read as a thread"),
+            }
+        };
+        let t = page("https://forums.space.com/threads/moon.5/");
+        assert_eq!(t.posts.iter().map(|p| p.id).collect::<Vec<_>>(), vec![10, 11]);
+        let p = &t.posts[0];
+        assert_eq!((p.author.id, p.author.name.as_str(), p.body_text.as_str()), (Some(7), "Ann", "Opening"));
+        assert_eq!(p.posted_at.as_deref(), Some("2019-10-03T20:49:00+00:00"));
+        // Repeated above a later page: it still belongs to page 1.
+        assert_eq!(page("https://forums.space.com/threads/moon.5/page-2").posts.len(), 1);
     }
 
     #[test]
