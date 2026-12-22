@@ -133,7 +133,11 @@ impl Store {
             forums: count("forums")?,
             threads: count("threads")?,
             posts: count("posts")?,
-            users: count("users")?,
+            // Some old boards hid member numbers from guests: count the names then.
+            users: match count("users")? {
+                0 => conn.query_row("SELECT COUNT(DISTINCT author_name) FROM posts", [], |r| r.get(0))?,
+                n => n,
+            },
             attachments: count("attachments")?,
             captures: count("captures")?,
         })

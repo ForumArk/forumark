@@ -346,6 +346,114 @@ pub fn bbcode_images(html: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// phpBB code boxes have a "Select all" link that needs the forum's own script.
+pub fn drop_select_all(html: &str) -> Cow<'_, str> {
+    if !html.contains("selectCode(") {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("<a ") {
+        let link = &rest[i..];
+        let (Some(open), Some(close)) = (link.find('>'), link.find("</a>")) else { break };
+        out.push_str(&rest[..i]);
+        if !(link[..open].contains("selectCode(") && open < close) {
+            out.push_str(&link[..close + 4]);
+        }
+        rest = &link[close + 4..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// IP.Board 2 draws quotes and code as two boxes under each other (`quotetop` + `quotemain`,
+/// `codetop` + `codemain`), styled by CSS the archive doesn't have. They become a normal
+/// quote and code box, like those of every other forum.
+pub fn ipb2_boxes(html: &str) -> Cow<'_, str> {
+    if !html.contains("class=\"quotetop\"") && !html.contains("class=\"codetop\"") {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    loop {
+        let quote = rest.find("<div class=\"quotetop\"");
+        let code = rest.find("<div class=\"codetop\"");
+        let (i, is_quote) = match (quote, code) {
+            (Some(q), Some(c)) if c < q => (c, false),
+            (Some(q), _) => (q, true),
+            (None, Some(c)) => (c, false),
+            (None, None) => break,
+        };
+        let main = if is_quote { "<div class=\"quotemain\"" } else { "<div class=\"codemain\"" };
+        let block = &rest[i..];
+        let parts = div_block(block).and_then(|(head, after)| {
+            let gap = block[after..].len() - block[after..].trim_start().len();
+            let body = &block[after + gap..];
+            let (text, end) = body.starts_with(main).then(|| div_block(body))??;
+            Some((head, text, after + gap + end))
+        });
+        out.push_str(&rest[..i]);
+        match parts {
+            Some((head, text, end)) => {
+                if is_quote {
+                    out.push_str(&format!("<blockquote><cite>{}</cite>{}</blockquote>", snapback(head), ipb2_boxes(text)));
+                } else {
+                    out.push_str(&format!("<pre class=\"code\">{text}</pre>"));
+                }
+                rest = &block[end..];
+            }
+            None => {
+                // Not the usual pair (cut-off post): leave this one as it is.
+                let n = block.find('>').map_or(block.len(), |n| n + 1);
+                out.push_str(&block[..n]);
+                rest = &block[n..];
+            }
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// The inside of the `<div …>` that `html` starts with, and where the div ends.
+fn div_block(html: &str) -> Option<(&str, usize)> {
+    let start = html.find('>')? + 1;
+    let (mut depth, mut at) = (1, start);
+    loop {
+        let close = at + html[at..].find("</div")?;
+        match html[at..close].find("<div") {
+            Some(open) => {
+                depth += 1;
+                at += open + 4;
+            }
+            None => {
+                depth -= 1;
+                let end = close + html[close..].find('>')? + 1;
+                if depth == 0 {
+                    return Some((&html[start..close], end));
+                }
+                at = end;
+            }
+        }
+    }
+}
+
+/// IP.Board's "go to the quoted post" picture becomes an arrow, as on XenForo.
+pub fn snapback(html: &str) -> Cow<'_, str> {
+    if !html.contains("snapback") {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("<img") {
+        let Some(end) = rest[i..].find('>').map(|e| i + e + 1) else { break };
+        out.push_str(&rest[..i]);
+        out.push_str(if rest[i..end].contains("snapback") { "↑" } else { &rest[i..end] });
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// XenForo's "Click to expand..." quote toggle does nothing in the archive (and showed up in
 /// search snippets): drop it.
 pub fn drop_expand_links(html: &str) -> Cow<'_, str> {
@@ -559,5 +667,22 @@ mod tests {
         // Mixed: correct and garbled in one string.
         assert_eq!(fix_mojibake("café vs cafÃ©"), "café vs café");
     }
-}
 
+    #[test]
+    fn ipb2_quotes_and_code_become_normal_boxes() {
+        let html = r#"a<div class="quotetop">QUOTE(Bob) <a href="x"><img alt="View Post" src="public/snapback.png"></a></div><div class="quotemain">one<div class="quotetop">QUOTE(Al)</div><div class="quotemain"><div>two</div></div></div>b<div class="codetop">CODE</div><div class="codemain" style="height:200px">x = 1<br>  y</div>c"#;
+        assert_eq!(
+            ipb2_boxes(html),
+            r#"a<blockquote><cite>QUOTE(Bob) <a href="x">↑</a></cite>one<blockquote><cite>QUOTE(Al)</cite><div>two</div></blockquote></blockquote>b<pre class="code">x = 1<br>  y</pre>c"#
+        );
+        // Cut off: nothing lost.
+        let cut = r#"a<div class="quotetop">QUOTE</div><div class="quotemain">never closed"#;
+        assert_eq!(ipb2_boxes(cut), cut);
+    }
+
+    #[test]
+    fn select_all_links_go() {
+        let html = r##"<p>Code: <a href="#" onclick="selectCode(this); return false;">Select all</a></p><a href="y">Select all</a>"##;
+        assert_eq!(drop_select_all(html), r#"<p>Code: </p><a href="y">Select all</a>"#);
+    }
+}

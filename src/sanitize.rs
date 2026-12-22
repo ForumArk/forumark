@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::embeds::embeds_to_links;
-use crate::tidy::{bbcode_images, drop_expand_links, smilies_to_emoji, staff_notes};
+use crate::tidy::{bbcode_images, drop_expand_links, drop_select_all, ipb2_boxes, snapback, smilies_to_emoji, staff_notes};
 
 use crate::urls::{
     IpbLink, PhpbbLink, SmfLink, VanillaLink, id_after, ipb_entry, ipb_link, normalize_path, page_number,
@@ -129,6 +129,35 @@ impl LinkContext {
         }
         if phpbb_link(rel).is_none() && vb_link(rel).is_none() {
             return None;
+        }
+        Some(self.original(&format!("{}{rel}", self.board_dir)))
+    }
+
+    /// Any other short link (`goto/post?id=9`, `./download/file.php?id=3`). Left alone it would
+    /// point at a page of the archive that doesn't exist, so it gets its full old address.
+    /// `None`: not a short link, or an empty one.
+    fn resolve_relative(&self, v: &str) -> Option<String> {
+        if v.is_empty() || v.starts_with(['#', '/', '?']) {
+            return None;
+        }
+        if v.split(['/', '?', '#']).next().is_some_and(|first| first.contains(':')) {
+            return None; // mailto:, javascript:, ... (dropped by the sanitizer when not allowed)
+        }
+        let (mut rel, mut up) = (v, false);
+        loop {
+            if let Some(r) = rel.strip_prefix("./") {
+                rel = r;
+            } else if let Some(r) = rel.strip_prefix("../") {
+                (rel, up) = (r, true);
+            } else {
+                break;
+            }
+        }
+        // Website copies made with HTTrack write other sites as `../other-site.com/page`,
+        // and people typed `www.site.com` without http://.
+        let host = rel.split(['/', '?', '#']).next().unwrap_or("");
+        if (up && looks_like_host(host)) || (host.starts_with("www.") && looks_like_host(host)) {
+            return Some(format!("http://{}", rel.strip_suffix("/index.html").map_or(rel.to_string(), |r| format!("{r}/"))));
         }
         Some(self.original(&format!("{}{rel}", self.board_dir)))
     }
@@ -285,8 +314,15 @@ impl LinkContext {
             self.original(&format!("/{}", v.trim_start_matches('/')))
         } else if let Some(rel) = self.relative_board_link(v) {
             rel
+        } else if let Some(full) = self.resolve_relative(v) {
+            full
         } else {
             v.to_string()
+        };
+        // `Http://site.com` (typed on a phone)
+        let absolute = match absolute.split_once("://") {
+            Some((s, rest)) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => format!("{}://{rest}", s.to_ascii_lowercase()),
+            _ => absolute,
         };
         if !(absolute.starts_with("http://") || absolute.starts_with("https://")) {
             return absolute; // mailto:, #anchor, relative oddities: leave alone
@@ -370,6 +406,23 @@ impl LinkContext {
     }
 }
 
+/// `i1083.photobucket.com`, but not `showthread.php` or `picture.jpg`.
+fn looks_like_host(s: &str) -> bool {
+    const FILES: [&str; 14] = ["php", "html", "htm", "asp", "aspx", "cgi", "jpg", "jpeg", "png", "gif", "bmp", "css", "js", "zip"];
+    let Some((name, tld)) = s.rsplit_once('.') else { return false };
+    !name.is_empty()
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && (2..=6).contains(&tld.len())
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+        && !FILES.contains(&tld.to_ascii_lowercase().as_str())
+}
+
+/// Broken markup in the original post (`href="<a href="`, `href="null"`): no link at all.
+fn junk_link(v: &str) -> bool {
+    let v = v.trim();
+    v.contains(['<', '>']) || matches!(v, "null" | "undefined")
+}
+
 /// Post id of a XenForo `goto/post?id=N` link.
 fn xenforo_goto_post(url: &str) -> Option<i64> {
     let rest = &url[url.find("/goto/post?")? + "/goto/post?".len()..];
@@ -391,6 +444,7 @@ pub fn clean_post_html(html: &str, ctx: &LinkContext) -> String {
         .attribute_filter(move |element, attribute, value| match (element, attribute) {
             // Email links are dropped (the address itself is hidden in the text).
             ("a", "href") if value.trim_start().to_ascii_lowercase().starts_with("mailto:") => None,
+            ("a", "href") | ("img", "src") if junk_link(value) => None,
             ("a", "href") => Some(Cow::Owned(ctx.rewrite(value, false))),
             ("img", "src") => Some(Cow::Owned(ctx.rewrite(value, true))),
             _ => Some(Cow::Borrowed(value)),
@@ -401,6 +455,9 @@ pub fn clean_post_html(html: &str, ctx: &LinkContext) -> String {
     let html = staff_notes(&html);
     let html = bbcode_images(&html);
     let html = drop_expand_links(&html);
+    let html = drop_select_all(&html);
+    let html = snapback(&html);
+    let html = ipb2_boxes(&html);
     b.clean(&html).to_string().replace("<img ", "<img loading=\"lazy\" ")
 }
 
@@ -470,6 +527,30 @@ mod tests {
         assert_eq!(c.rewrite("https://forums.example.com/index.php?board=2.0", false), "/rm/forums/2/");
         assert_eq!(c.rewrite("https://forums.example.com/index.php?action=profile;u=7", false), "/rm/members/7/");
         assert_eq!(c.original_page("https://f.example/index.php?topic=5.0", 3), "https://f.example/index.php?topic=5.30");
+    }
+
+    #[test]
+    fn short_links_never_point_into_the_archive_by_accident() {
+        let mut known = KnownPages::default();
+        known.threads.insert(5, 3);
+        known.posts.insert(99, (5, 2));
+        let c = LinkContext { known: Some(Arc::new(known)), ..ctx() };
+        assert_eq!(c.rewrite("goto/post?id=99#post-99", false), "/rm/threads/5/page-2/#post-99");
+        assert_eq!(c.rewrite("goto/post?id=98", false), "https://web.archive.org/web/2/https://forums.example.com/goto/post?id=98");
+        let b = LinkContext { board_dir: "/forum/".into(), ..c.clone() };
+        assert_eq!(b.rewrite("./download/file.php?id=3&mode=view", false), "https://web.archive.org/web/2/https://forums.example.com/forum/download/file.php?id=3&mode=view");
+        assert_eq!(b.rewrite("./download/file.php?id=3", true), "https://web.archive.org/web/2im_/https://forums.example.com/forum/download/file.php?id=3");
+        // HTTrack copies, and addresses typed without http://
+        assert_eq!(c.rewrite("../i1083.photobucket.com/a/IMG_1.jpg", false), "http://i1083.photobucket.com/a/IMG_1.jpg");
+        assert_eq!(c.rewrite("../www.site.com/index.html", false), "http://www.site.com/");
+        assert_eq!(c.rewrite("www.site.com/x", false), "http://www.site.com/x");
+        assert_eq!(c.rewrite("../picture.jpg", true), "https://web.archive.org/web/2im_/https://forums.example.com/picture.jpg");
+        assert_eq!(c.rewrite("Http://www.site.com/A.jpg", true), "https://web.archive.org/web/2im_/http://www.site.com/A.jpg");
+        // Untouched
+        for v in ["#post-1", "", "ftp://x.org/a", "tel:123"] {
+            assert_eq!(c.rewrite(v, false), v);
+        }
+        assert_eq!(clean_post_html("<a href=\"javascript:x()\">a</a><a href=\"&lt;a href=\">b</a>", &c), "<a rel=\"nofollow noopener\">a</a><a rel=\"nofollow noopener\">b</a>");
     }
 
     #[test]
