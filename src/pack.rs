@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use rayon::prelude::*;
 use rusqlite::{Connection, params};
 
 pub const FORMAT: &str = "forumark-pack-1";
@@ -61,6 +62,29 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
+struct Row {
+    path: String,
+    data: Vec<u8>,
+    gzip: bool,
+    etag: String,
+    raw_len: usize,
+}
+
+fn read_row(dir: &Path, file: &Path) -> Result<Row> {
+    let path = file.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
+    let raw = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let (raw_len, etag) = (raw.len(), etag(&raw));
+    if compressible(&path) && raw_len > 200 {
+        let mut enc = GzEncoder::new(Vec::with_capacity(raw_len / 3), Compression::new(9));
+        enc.write_all(&raw)?;
+        let z = enc.finish()?;
+        if z.len() < raw_len {
+            return Ok(Row { path, data: z, gzip: true, etag, raw_len });
+        }
+    }
+    Ok(Row { path, data: raw, gzip: false, etag, raw_len })
+}
+
 /// Pack every file under `dir` into a new pack at `out` (written next to it, then renamed,
 /// so a half-written pack never takes the place of a good one).
 pub fn pack_dir(dir: &Path, out: &Path) -> Result<PackReport> {
@@ -83,22 +107,15 @@ pub fn pack_dir(dir: &Path, out: &Path) -> Result<PackReport> {
     let tx = conn.transaction()?;
     {
         let mut ins = tx.prepare("INSERT INTO files (path, data, gzip, etag) VALUES (?1, ?2, ?3, ?4)")?;
-        for file in &files {
-            let rel = file.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
-            let raw = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
-            report.bytes_in += raw.len() as u64;
-            let tag = etag(&raw);
-            let (data, gz) = if compressible(&rel) && raw.len() > 200 {
-                let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 3), Compression::new(9));
-                enc.write_all(&raw)?;
-                let z = enc.finish()?;
-                if z.len() < raw.len() { (z, true) } else { (raw, false) }
-            } else {
-                (raw, false)
-            };
-            report.bytes_out += data.len() as u64;
-            ins.execute(params![rel, data, gz as i64, tag])?;
-            report.files += 1;
+        // Reading and compressing is spread over all cores; rows go in one by one, in order.
+        for batch in files.chunks(2_000) {
+            let rows: Vec<Row> = batch.par_iter().map(|f| read_row(dir, f)).collect::<Result<_>>()?;
+            for r in rows {
+                report.bytes_in += r.raw_len as u64;
+                report.bytes_out += r.data.len() as u64;
+                ins.execute(params![r.path, r.data, r.gzip as i64, r.etag])?;
+                report.files += 1;
+            }
         }
     }
     tx.execute("INSERT INTO meta VALUES ('format', ?1)", [FORMAT])?;

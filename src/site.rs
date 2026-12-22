@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime};
 use minijinja::{Environment, Value, context};
+use rayon::prelude::*;
 
 fn v<T: Serialize>(x: T) -> Value {
     Value::from(minijinja::value::Serde(x))
@@ -29,7 +30,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::tidy::fix_text;
-use crate::removals::{Applied, Removals, hide_emails};
+use crate::removals::{Applied, Removals, hide_emails, scrub_names};
 use crate::sanitize::{KnownPages, LinkContext, clean_post_html, local_href};
 use crate::store::Store;
 
@@ -454,15 +455,23 @@ fn write_page(out: &Path, rel_dir: &str, html: &str) -> Result<()> {
     fs::write(dir.join("index.html"), html).with_context(|| format!("writing {}", dir.display()))
 }
 
-struct Builder<'a> {
-    conn: &'a Connection,
-    /// Removal requests in effect on `conn` for this build.
-    removals: Applied<'a>,
+/// Everything needed to render a page, without the database: shared by all render threads.
+struct Renderer<'a> {
     opts: &'a BuildOptions,
     env: Environment<'static>,
     links: LinkContext,
     forums: HashMap<i64, ForumRow>,
     thread_counts: HashMap<i64, i64>,
+    /// Names to take out of quotes and mentions (removal requests).
+    scrub: Vec<String>,
+}
+
+/// The build itself: reads the database (one thread) and hands batches to the renderer.
+struct Builder<'a> {
+    conn: &'a Connection,
+    /// Removal requests in effect on `conn` for this build.
+    _removals: Applied<'a>,
+    r: Renderer<'a>,
     report: BuildReport,
     /// Indexable pages for the sitemap: absolute URL and last modification.
     sitemap: Vec<(String, Option<String>)>,
@@ -478,7 +487,47 @@ struct CollectionCard {
     groups: Vec<String>,
 }
 
-impl<'a> Builder<'a> {
+impl<'a> std::ops::Deref for Builder<'a> {
+    type Target = Renderer<'a>;
+    fn deref(&self) -> &Renderer<'a> {
+        &self.r
+    }
+}
+
+/// A sitemap line: absolute address and last modification.
+type SitemapEntry = (String, Option<String>);
+
+/// One post as stored: id, page, author id, author, date, html, text.
+type PostRow = (i64, u32, Option<i64>, String, Option<String>, String, String);
+
+/// A thread as read from the database, ready to be rendered on any thread.
+struct RawThread {
+    id: i64,
+    title: String,
+    path: String,
+    forum_id: Option<i64>,
+    total_pages: u32,
+    /// (post id, file name, path)
+    attachments: Vec<(i64, String, String)>,
+    posts: Vec<PostRow>,
+}
+
+/// What rendering one thread adds to the build report.
+#[derive(Default)]
+struct ThreadOut {
+    pages: usize,
+    missing: usize,
+    thin: bool,
+    sitemap: Vec<SitemapEntry>,
+}
+
+/// Posts read before a batch is rendered: enough to keep every core busy, small enough
+/// that memory stays flat however big the forum is.
+const BATCH_POSTS: usize = 20_000;
+/// Threads (or members) per batch at most.
+const BATCH_ITEMS: usize = 5_000;
+
+impl<'a> Renderer<'a> {
     /// Absolute URL of an archive page, when `--public-url` is set.
     fn canonical(&self, rel_dir: &str) -> Option<String> {
         let rel = rel_dir.trim_matches('/');
@@ -558,7 +607,8 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn render(&mut self, tpl: &str, rel_dir: &str, ctx: minijinja::Value, meta: PageMeta) -> Result<()> {
+    /// Render and write one page. Returns its sitemap entry if search engines may list it.
+    fn write(&self, tpl: &str, rel_dir: &str, ctx: minijinja::Value, meta: PageMeta) -> Result<Option<SitemapEntry>> {
         let canonical = self.canonical(rel_dir);
         let page = context! {
             description => meta.description,
@@ -571,10 +621,15 @@ impl<'a> Builder<'a> {
             html = html.replacen("__OG_TITLE__", &self.og_title(&html), 1);
         }
         write_page(&self.opts.out_dir, rel_dir, &html)?;
+        Ok(canonical.filter(|_| !meta.noindex).map(|url| (url, meta.lastmod)))
+    }
+}
+
+impl<'a> Builder<'a> {
+    fn render(&mut self, tpl: &str, rel_dir: &str, ctx: minijinja::Value, meta: PageMeta) -> Result<()> {
+        let entry = self.r.write(tpl, rel_dir, ctx, meta)?;
         self.report.pages += 1;
-        if let (false, Some(url)) = (meta.noindex, canonical) {
-            self.sitemap.push((url, meta.lastmod));
-        }
+        self.sitemap.extend(entry);
         Ok(())
     }
 
@@ -714,7 +769,8 @@ impl<'a> Builder<'a> {
             posts: i64,
             last: String,
         }
-        let ids: Vec<i64> = self.forums.keys().copied().collect();
+        let mut ids: Vec<i64> = self.forums.keys().copied().collect();
+        ids.sort_unstable();
         let mut stmt = self.conn.prepare(
             "SELECT t.id, t.title, t.path, COALESCE(t.author_name, ''), COUNT(p.id) AS n, MAX(p.posted_at) AS last
                FROM threads t LEFT JOIN posts p ON p.thread_id = t.id
@@ -770,6 +826,57 @@ impl<'a> Builder<'a> {
     }
 
     fn build_threads(&mut self) -> Result<()> {
+        let threads: Vec<(i64, String, String, Option<i64>, u32)> = self
+            .conn
+            .prepare(
+                "SELECT t.id, t.title, t.path, t.forum_id, t.total_pages FROM threads t
+                  WHERE EXISTS (SELECT 1 FROM posts p WHERE p.thread_id = t.id) ORDER BY t.id",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+
+        let conn = self.conn;
+        let mut posts_stmt = conn.prepare(
+            "SELECT id, page, author_id, author_name, posted_at, body_html, body_text FROM posts
+              WHERE thread_id = ?1 ORDER BY page, position, id",
+        )?;
+        let mut att_stmt =
+            conn.prepare("SELECT post_id, filename, path FROM attachments WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)")?;
+
+        let mut batch: Vec<RawThread> = Vec::new();
+        let mut waiting = 0;
+        for (id, title, path, forum_id, total_pages) in threads {
+            let attachments = att_stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+            let posts: Vec<PostRow> = posts_stmt
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            waiting += posts.len();
+            batch.push(RawThread { id, title: fix_text(title), path, forum_id, total_pages, attachments, posts });
+            if waiting >= BATCH_POSTS || batch.len() >= BATCH_ITEMS {
+                self.render_threads(std::mem::take(&mut batch))?;
+                waiting = 0;
+            }
+        }
+        self.render_threads(batch)
+    }
+
+    /// Render a batch of threads on all cores; results are added in thread order.
+    fn render_threads(&mut self, batch: Vec<RawThread>) -> Result<()> {
+        let r = &self.r;
+        let done: Vec<ThreadOut> = batch.into_par_iter().map(|t| r.render_thread(t)).collect::<Result<_>>()?;
+        for t in done {
+            self.report.pages += t.pages;
+            self.report.thread_pages += t.pages;
+            self.report.missing_thread_pages += t.missing;
+            self.report.thin_threads += t.thin as usize;
+            self.sitemap.extend(t.sitemap);
+        }
+        Ok(())
+    }
+}
+
+impl<'a> Renderer<'a> {
+    fn render_thread(&self, thread: RawThread) -> Result<ThreadOut> {
         #[derive(Serialize)]
         struct AttachmentView {
             filename: String,
@@ -785,119 +892,95 @@ impl<'a> Builder<'a> {
             attachments: Vec<AttachmentView>,
         }
 
-        let threads: Vec<(i64, String, String, Option<i64>, u32)> = self
-            .conn
-            .prepare(
-                "SELECT t.id, t.title, t.path, t.forum_id, t.total_pages FROM threads t
-                  WHERE EXISTS (SELECT 1 FROM posts p WHERE p.thread_id = t.id) ORDER BY t.id",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, fix_text(r.get(1)?), r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-
-        let mut posts_stmt = self.conn.prepare(
-            "SELECT id, page, author_id, author_name, posted_at, body_html, body_text FROM posts
-              WHERE thread_id = ?1 ORDER BY page, position, id",
-        )?;
-        let mut att_stmt =
-            self.conn.prepare("SELECT post_id, filename, path FROM attachments WHERE post_id IN (SELECT id FROM posts WHERE thread_id = ?1)")?;
-
-        for (tid, title, path, forum_id, total_pages) in threads {
-            let mut atts: HashMap<i64, Vec<AttachmentView>> = HashMap::new();
-            for row in att_stmt.query_map([tid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))? {
-                let (pid, filename, apath) = row?;
-                let href = self.links.wayback(&self.links.original(&apath), false);
-                atts.entry(pid).or_default().push(AttachmentView { filename, href });
-            }
-            let mut by_page: BTreeMap<u32, Vec<PostView>> = BTreeMap::new();
-            // Plain text, author and date per post, for descriptions and structured data.
-            let mut text_by_page: BTreeMap<u32, Vec<PostText>> = BTreeMap::new();
-            type PostRow = (i64, u32, Option<i64>, String, Option<String>, String, String);
-            let rows: Vec<PostRow> = posts_stmt
-                .query_map([tid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
-                .collect::<rusqlite::Result<_>>()?;
-            for (pid, page, author_id, author, posted_at, body, text) in rows {
-                let (body, text) = (fix_text(body), fix_text(text));
-                // Email addresses people wrote in posts are hidden, and removed members' names
-                // are taken out of quotes.
-                let text = self.removals.scrub(&hide_emails(&post_text(&body, text)));
-                let author = hide_emails(&author);
-                let body = self.removals.scrub(&hide_emails(&clean_post_html(&body, &self.links)));
-                text_by_page.entry(page).or_default().push(PostText {
-                    id: pid,
-                    author: author.clone(),
-                    author_dir: author_id.map(|u| local_href("", "members", u, 1)),
-                    date: posted_at.clone(),
-                    text,
-                });
-                by_page.entry(page).or_default().push(PostView {
-                    id: pid,
-                    author,
-                    author_href: author_id.map(|u| local_href(&self.opts.base, "members", u, 1)),
-                    date: display_date(posted_at.as_deref()),
-                    body,
-                    attachments: atts.remove(&pid).unwrap_or_default(),
-                });
-            }
-            // "12 replies, 2014–2016": tells a searcher what kind of page this is before they click.
-            let summary = {
-                let posts: usize = text_by_page.values().map(Vec::len).sum();
-                let years: Vec<&str> = text_by_page.values().flatten().filter_map(|p| p.date.as_deref()).filter(|d| d.len() >= 4).map(|d| &d[..4]).collect();
-                let span = match (years.iter().min(), years.iter().max()) {
-                    (Some(a), Some(b)) if a != b => format!("{a}–{b}"),
-                    (Some(a), _) => a.to_string(),
-                    _ => String::new(),
-                };
-                // With pages missing the preserved posts undercount the replies: say how long
-                // the thread was instead.
-                let complete = text_by_page.len() as u32 >= total_pages.max(1);
-                let replies = match (complete, posts.saturating_sub(1)) {
-                    (false, _) => format!("{} pages", total_pages.max(1)),
-                    (true, 0) => String::new(),
-                    (true, 1) => "1 reply".to_string(),
-                    (true, n) => format!("{n} replies"),
-                };
-                [replies, span].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
-            };
-            let max_page = by_page.keys().copied().max().unwrap_or(1);
-            let total = total_pages.max(max_page).max(1);
-            let thin = thin_thread(total, text_by_page.values().flatten().map(|p| p.text.as_str()));
-            if thin {
-                self.report.thin_threads += 1;
-            }
-            let crumbs = forum_id.map(|f| self.forum_chain(f)).unwrap_or_default();
-            let forum_title = crumbs.last().map(|c| c.title.clone()).unwrap_or_default();
-            let original_thread = self.links.original(&path);
-
-            for page in 1..=total {
-                let posts = by_page.remove(&page).unwrap_or_default();
-                let missing = if posts.is_empty() {
-                    self.report.missing_thread_pages += 1;
-                    let orig = self.links.original_page(&original_thread, page);
-                    Some(self.links.wayback(&orig, false))
-                } else {
-                    None
-                };
-                let base = self.opts.base.clone();
-                let p = pager(page, total, |n| local_href(&base, "threads", tid, n));
-                let ctx = context! {
-                    site => v(self.site()),
-                    crumbs => v(crumbs.clone()),
-                    thread => v(context! { title => title.clone(), forum => forum_title.clone(), original => original_thread.clone() }),
-                    posts => v(posts),
-                    missing => v(missing),
-                    pager => v(p),
-                };
-                let dir = local_href("", "threads", tid, page);
-                let texts = text_by_page.remove(&page).unwrap_or_default();
-                let mut meta = self.thread_meta(&title, &original_thread, &dir, page, &texts, &summary);
-                if thin {
-                    meta = PageMeta { noindex: true, ..Default::default() };
-                }
-                self.render("thread.html", &dir, ctx, meta)?;
-                self.report.thread_pages += 1;
-            }
+        let RawThread { id: tid, title, path, forum_id, total_pages, attachments, posts } = thread;
+        let mut atts: HashMap<i64, Vec<AttachmentView>> = HashMap::new();
+        for (pid, filename, apath) in attachments {
+            let href = self.links.wayback(&self.links.original(&apath), false);
+            atts.entry(pid).or_default().push(AttachmentView { filename, href });
         }
-        Ok(())
+        let mut by_page: BTreeMap<u32, Vec<PostView>> = BTreeMap::new();
+        // Plain text, author and date per post, for descriptions and structured data.
+        let mut text_by_page: BTreeMap<u32, Vec<PostText>> = BTreeMap::new();
+        for (pid, page, author_id, author, posted_at, body, text) in posts {
+            let (body, text) = (fix_text(body), fix_text(text));
+            // Email addresses people wrote in posts are hidden, and removed members' names
+            // are taken out of quotes.
+            let text = scrub_names(&hide_emails(&post_text(&body, text)), &self.scrub);
+            let author = hide_emails(&author);
+            let body = scrub_names(&hide_emails(&clean_post_html(&body, &self.links)), &self.scrub);
+            text_by_page.entry(page).or_default().push(PostText {
+                id: pid,
+                author: author.clone(),
+                author_dir: author_id.map(|u| local_href("", "members", u, 1)),
+                date: posted_at.clone(),
+                text,
+            });
+            by_page.entry(page).or_default().push(PostView {
+                id: pid,
+                author,
+                author_href: author_id.map(|u| local_href(&self.opts.base, "members", u, 1)),
+                date: display_date(posted_at.as_deref()),
+                body,
+                attachments: atts.remove(&pid).unwrap_or_default(),
+            });
+        }
+        // "12 replies, 2014–2016": tells a searcher what kind of page this is before they click.
+        let summary = {
+            let posts: usize = text_by_page.values().map(Vec::len).sum();
+            let years: Vec<&str> = text_by_page.values().flatten().filter_map(|p| p.date.as_deref()).filter(|d| d.len() >= 4).map(|d| &d[..4]).collect();
+            let span = match (years.iter().min(), years.iter().max()) {
+                (Some(a), Some(b)) if a != b => format!("{a}–{b}"),
+                (Some(a), _) => a.to_string(),
+                _ => String::new(),
+            };
+            // With pages missing the preserved posts undercount the replies: say how long
+            // the thread was instead.
+            let complete = text_by_page.len() as u32 >= total_pages.max(1);
+            let replies = match (complete, posts.saturating_sub(1)) {
+                (false, _) => format!("{} pages", total_pages.max(1)),
+                (true, 0) => String::new(),
+                (true, 1) => "1 reply".to_string(),
+                (true, n) => format!("{n} replies"),
+            };
+            [replies, span].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
+        };
+        let max_page = by_page.keys().copied().max().unwrap_or(1);
+        let total = total_pages.max(max_page).max(1);
+        let thin = thin_thread(total, text_by_page.values().flatten().map(|p| p.text.as_str()));
+        let crumbs = forum_id.map(|f| self.forum_chain(f)).unwrap_or_default();
+        let forum_title = crumbs.last().map(|c| c.title.clone()).unwrap_or_default();
+        let original_thread = self.links.original(&path);
+
+        let mut out = ThreadOut { thin, ..Default::default() };
+        for page in 1..=total {
+            let posts = by_page.remove(&page).unwrap_or_default();
+            let missing = if posts.is_empty() {
+                out.missing += 1;
+                let orig = self.links.original_page(&original_thread, page);
+                Some(self.links.wayback(&orig, false))
+            } else {
+                None
+            };
+            let base = self.opts.base.clone();
+            let p = pager(page, total, |n| local_href(&base, "threads", tid, n));
+            let ctx = context! {
+                site => v(self.site()),
+                crumbs => v(crumbs.clone()),
+                thread => v(context! { title => title.clone(), forum => forum_title.clone(), original => original_thread.clone() }),
+                posts => v(posts),
+                missing => v(missing),
+                pager => v(p),
+            };
+            let dir = local_href("", "threads", tid, page);
+            let texts = text_by_page.remove(&page).unwrap_or_default();
+            let mut meta = self.thread_meta(&title, &original_thread, &dir, page, &texts, &summary);
+            if thin {
+                meta = PageMeta { noindex: true, ..Default::default() };
+            }
+            out.sitemap.extend(self.write("thread.html", &dir, ctx, meta)?);
+            out.pages += 1;
+        }
+        Ok(out)
     }
 
     /// Description, sitemap date and structured data for one thread page.
@@ -956,6 +1039,9 @@ impl<'a> Builder<'a> {
         PageMeta { description: Some(description), noindex: false, lastmod, jsonld }
     }
 
+}
+
+impl<'a> Builder<'a> {
     /// Curated A–Z lists: `<slug>/` lists the boards, `<slug>/<board id>/` their threads.
     fn build_collections(&mut self) -> Result<()> {
         #[derive(Serialize)]
@@ -1068,30 +1154,47 @@ impl<'a> Builder<'a> {
             .prepare("SELECT id, name FROM users ORDER BY id")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut stmt = self.conn.prepare(
+        let conn = self.conn;
+        let mut stmt = conn.prepare(
             // `main.posts` keeps the author index usable when removal views are active.
             "SELECT t.id, t.title, COUNT(*) FROM posts p JOIN threads t ON t.id = p.thread_id
               WHERE p.id IN (SELECT id FROM main.posts WHERE author_id = ?1) AND p.author_id = ?1
               GROUP BY t.id ORDER BY MAX(p.posted_at) DESC",
         )?;
+        type Member = (i64, String, Vec<Row>);
+        fn render_members(b: &mut Builder, batch: Vec<Member>) -> Result<()> {
+            let (r, n) = (&b.r, batch.len());
+            batch.into_par_iter().try_for_each(|(uid, name, threads)| {
+                let total: i64 = threads.iter().map(|t| t.posts).sum();
+                let ctx = context! {
+                    site => v(r.site()),
+                    crumbs => v(Vec::<Crumb>::new()),
+                    member => v(context! { name => hide_emails(&name), posts => total }),
+                    threads => v(threads),
+                };
+                // Member pages stay out of search engines: they are about people, not topics.
+                let meta = PageMeta { noindex: true, ..Default::default() };
+                r.write("member.html", &local_href("", "members", uid, 1), ctx, meta).map(drop)
+            })?;
+            b.report.pages += n;
+            Ok(())
+        }
+        let mut batch: Vec<Member> = Vec::new();
+        let mut waiting = 0;
         for (uid, name) in users {
             let threads: Vec<Row> = stmt
                 .query_map(params![uid], |r| {
                     Ok(Row { href: local_href(&self.opts.base, "threads", r.get(0)?, 1), title: fix_text(r.get(1)?), posts: r.get(2)? })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            let total: i64 = threads.iter().map(|t| t.posts).sum();
-            let ctx = context! {
-                site => v(self.site()),
-                crumbs => v(Vec::<Crumb>::new()),
-                member => v(context! { name => hide_emails(&name), posts => total }),
-                threads => v(threads),
-            };
-            // Member pages stay out of search engines: they are about people, not topics.
-            let meta = PageMeta { noindex: true, ..Default::default() };
-            self.render("member.html", &local_href("", "members", uid, 1), ctx, meta)?;
+            waiting += threads.len();
+            batch.push((uid, name, threads));
+            if waiting >= BATCH_POSTS || batch.len() >= BATCH_ITEMS {
+                render_members(self, std::mem::take(&mut batch))?;
+                waiting = 0;
+            }
         }
-        Ok(())
+        render_members(self, batch)
     }
 }
 
@@ -1160,18 +1263,21 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
 
     let mut b = Builder {
         conn,
-        removals,
-        opts,
-        env: env()?,
-        links: LinkContext {
-            origin: opts.origin.trim_end_matches('/').to_string(),
-            base: opts.base.clone(),
-            known: Some(std::sync::Arc::new(known)),
-            board_dir,
-            also_hosts: opts.also_hosts.clone(),
+        r: Renderer {
+            opts,
+            env: env()?,
+            links: LinkContext {
+                origin: opts.origin.trim_end_matches('/').to_string(),
+                base: opts.base.clone(),
+                known: Some(std::sync::Arc::new(known)),
+                board_dir,
+                also_hosts: opts.also_hosts.clone(),
+            },
+            forums,
+            thread_counts,
+            scrub: removals.names().to_vec(),
         },
-        forums,
-        thread_counts,
+        _removals: removals,
         report: BuildReport::default(),
         sitemap: Vec::new(),
         collection_cards: Vec::new(),
