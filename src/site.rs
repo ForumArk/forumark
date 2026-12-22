@@ -10,12 +10,14 @@
 //! <collection>/[<board id>/]index.html   curated A–Z lists (optional)
 //! sitemap.xml, sitemap-N.xml      for search engines (with --public-url)
 //! assets/style.css
+//! assets/page.js
 //! pagefind/, pagefind-N/          search index parts + UI
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDateTime};
@@ -266,7 +268,16 @@ struct Site<'a> {
     see_also_url: Option<&'a str>,
     site_name: Option<&'a str>,
     og_image: Option<&'a str>,
+    /// Start of the file's content hash (the same as its ETag in a pack): browsers may keep
+    /// `style.css?v=…` for good, because a changed file gets a new address.
+    css_version: &'static str,
+    js_version: &'static str,
 }
+
+const STYLE_CSS: &str = include_str!("../templates/style.css");
+const PAGE_JS: &str = include_str!("../templates/page.js");
+static CSS_VERSION: LazyLock<String> = LazyLock::new(|| crate::pack::content_version(STYLE_CSS.as_bytes()));
+static JS_VERSION: LazyLock<String> = LazyLock::new(|| crate::pack::content_version(PAGE_JS.as_bytes()));
 
 #[derive(Serialize, Clone)]
 struct Crumb {
@@ -555,6 +566,8 @@ impl<'a> Renderer<'a> {
             see_also_url: self.opts.see_also.as_ref().map(|s| s.1.as_str()),
             site_name: self.opts.site_name.as_deref(),
             og_image: self.opts.og_image.as_deref(),
+            css_version: CSS_VERSION.as_str(),
+            js_version: JS_VERSION.as_str(),
         }
     }
 
@@ -971,6 +984,7 @@ impl<'a> Renderer<'a> {
                 site => v(self.site()),
                 crumbs => v(crumbs.clone()),
                 thread => v(context! { title => title.clone(), forum => forum_title.clone(), original => original_thread.clone() }),
+                images => posts.iter().any(|p| p.body.contains("<img ")),
                 posts => v(posts),
                 missing => v(missing),
                 pager => v(p),
@@ -1305,7 +1319,8 @@ pub fn build(store: &Store, opts: &BuildOptions) -> Result<BuildReport> {
 
     let assets = opts.out_dir.join("assets");
     fs::create_dir_all(&assets)?;
-    fs::write(assets.join("style.css"), include_str!("../templates/style.css"))?;
+    fs::write(assets.join("style.css"), STYLE_CSS)?;
+    fs::write(assets.join("page.js"), PAGE_JS)?;
     fs::write(assets.join("favicon.svg"), include_str!("../templates/favicon.svg"))?;
 
     if !opts.skip_search {
