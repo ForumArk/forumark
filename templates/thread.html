@@ -10,7 +10,8 @@
 {{ m.pager(pager) }}
 {% if missing %}
 <p class="missing" data-pagefind-ignore>This page of the thread was not preserved. <a href="{{ missing }}">Try the Wayback Machine</a>{% if site.see_also_url %}, or look for it in <a href="{{ site.see_also_url }}" rel="noopener">{{ site.see_also_name }}</a>'s more complete archive{% endif %}.</p>
-{% endif %}
+{% if saved_page %}<p class="pager" data-pagefind-ignore><a href="{{ saved_page.href }}">{% if saved_page.later %}Next saved page: {{ saved_page.page }} ›{% else %}‹ Last saved page: {{ saved_page.page }}{% endif %}</a></p>
+{% endif %}{% endif %}
 {% for p in posts %}
 <section class="post" id="post-{{ p.id }}">
   <aside class="post-author" data-pagefind-ignore>

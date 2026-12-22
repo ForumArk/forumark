@@ -5,10 +5,12 @@
 <h1>{{ forum.title }}</h1>
 {% if subforums %}<ul class="forum-list">{% for f in subforums %}<li><a href="{{ f.href }}">{{ f.title }}</a> <span class="count">{{ f.threads }} thread{% if f.threads != 1 %}s{% endif %}</span></li>{% endfor %}</ul>{% endif %}
 {{ m.pager(pager) }}
+{# Here and not in style.css: a change there gives every page of every archive a new link to it. #}
+<style>.not-saved { display: inline-block; padding: 0 .45rem; font-size: .8rem; color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); white-space: nowrap; }</style>
 <table class="thread-list">
 <thead><tr><th>Thread</th><th>Started by</th><th>Posts</th><th>Last post</th></tr></thead>
 <tbody>
-{% for t in threads %}<tr><td><a href="{{ t.href }}">{{ t.title }}</a></td><td>{{ t.author }}</td><td>{{ t.posts }}</td><td>{{ t.last }}</td></tr>{% endfor %}
+{% for t in threads %}<tr><td><a href="{{ t.href }}"{% if not t.posts %} rel="nofollow"{% endif %}>{{ t.title }}</a>{% if not t.posts %} <span class="not-saved" title="This archive has no copy of this thread. The link opens the Wayback Machine, which may have one.">not saved</span>{% endif %}</td><td>{{ t.author }}</td><td>{{ t.posts or "–" }}</td><td>{{ t.last }}</td></tr>{% endfor %}
 </tbody>
 </table>
 {{ m.pager(pager) }}

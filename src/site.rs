@@ -975,6 +975,7 @@ impl<'a> Renderer<'a> {
             [replies, span].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
         };
         let max_page = by_page.keys().copied().max().unwrap_or(1);
+        let saved: std::collections::BTreeSet<u32> = by_page.keys().copied().collect();
         let total = total_pages.max(max_page).max(1);
         let thin = thin_thread(total, text_by_page.values().flatten().map(|p| p.text.as_str()));
         let crumbs = forum_id.map(|f| self.forum_chain(f)).unwrap_or_default();
@@ -992,6 +993,12 @@ impl<'a> Renderer<'a> {
                 None
             };
             let base = self.opts.base.clone();
+            // From a page that wasn't preserved: where the thread goes on (or else where it stopped).
+            let saved_page = missing.as_ref().and_then(|_| {
+                let later = saved.range(page..).next();
+                let n = *later.or_else(|| saved.range(..page).next_back())?;
+                Some(context! { page => n, href => local_href(&base, "threads", tid, n), later => later.is_some() })
+            });
             let p = pager(page, total, |n| local_href(&base, "threads", tid, n));
             let ctx = context! {
                 site => v(self.site()),
@@ -1000,6 +1007,7 @@ impl<'a> Renderer<'a> {
                 images => posts.iter().any(|p| p.body.contains("<img ")),
                 posts => v(posts),
                 missing => v(missing),
+                saved_page => v(saved_page),
                 pager => v(p),
             };
             let dir = local_href("", "threads", tid, page);
