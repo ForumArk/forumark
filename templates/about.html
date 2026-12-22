@@ -8,7 +8,7 @@
 <section class="about-numbers">
   <h2>In this archive</h2>
   <ul>
-    <li>{{ stats.threads }} threads, {{ stats.posts }} posts and {{ stats.users }} members, rebuilt from copies the <a href="https://web.archive.org/" rel="noopener">Wayback Machine</a> saved over the years.</li>
+    <li>{{ stats.threads }} threads, {{ stats.posts }} posts and {{ stats.users }} members, rebuilt from {% if from_backup %}a backup of the forum that a fan made before it closed{% else %}copies the <a href="https://web.archive.org/" rel="noopener">Wayback Machine</a> saved over the years{% endif %}.</li>
     {% if first_post and last_post %}<li>Posts from {{ first_post }} to {{ last_post }}.</li>{% endif %}
     <li>Original address: {{ site.origin }}</li>
     {% if site.see_also_url %}<li><a href="{{ site.see_also_url }}" rel="noopener">{{ site.see_also_name }}</a> has a more complete archive of this forum.</li>{% endif %}

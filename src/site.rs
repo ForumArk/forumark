@@ -147,6 +147,8 @@ struct PageMeta {
 
 /// Plain-text excerpt of at most `max` characters, cut at a word boundary.
 fn snippet(text: &str, max: usize) -> String {
+    // XenForo's quote toggle is part of the stored text of older imports.
+    let text = text.replace("Click to expand...", " ");
     let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if t.chars().count() <= max {
         return t;
@@ -673,6 +675,9 @@ impl<'a> Builder<'a> {
             crumbs => v(vec![Crumb { title: "About this forum".into(), href: format!("{}about/", self.opts.base) }]),
             body => Value::from_safe_string(body),
             stats => v(context! { threads => group_digits(stats.threads), posts => group_digits(stats.posts), users => group_digits(stats.users) }),
+            // No Wayback copies at all: a backup somebody made of the whole forum.
+            from_backup => self.conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM captures) AND NOT EXISTS (SELECT 1 FROM captures WHERE source = 'wayback')", [], |r| r.get::<_, bool>(0))?,
             first_post => month(first),
             last_post => month(last),
         };
