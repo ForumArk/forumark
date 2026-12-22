@@ -6,12 +6,14 @@ pub mod forumscraper;
 pub mod model;
 pub mod pack;
 pub mod parse;
+mod quotes;
 pub mod removals;
 pub mod sanitize;
 pub mod site;
 pub mod store;
 pub mod tidy;
 pub mod urls;
+pub mod vanilla_api;
 pub mod wayback;
 
 /// Where the Forum Ark project lives; linked from every built site and sent in the User-Agent.

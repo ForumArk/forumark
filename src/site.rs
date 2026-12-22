@@ -30,6 +30,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::tidy::fix_text;
+use crate::quotes::Seen;
 use crate::removals::{Applied, Removals, hide_emails, scrub_names};
 use crate::sanitize::{KnownPages, LinkContext, clean_post_html, local_href};
 use crate::store::Store;
@@ -901,6 +902,7 @@ impl<'a> Renderer<'a> {
         let mut by_page: BTreeMap<u32, Vec<PostView>> = BTreeMap::new();
         // Plain text, author and date per post, for descriptions and structured data.
         let mut text_by_page: BTreeMap<u32, Vec<PostText>> = BTreeMap::new();
+        let mut seen = Seen::default();
         for (pid, page, author_id, author, posted_at, body, text) in posts {
             let (body, text) = (fix_text(body), fix_text(text));
             // Email addresses people wrote in posts are hidden, and removed members' names
@@ -908,6 +910,8 @@ impl<'a> Renderer<'a> {
             let text = scrub_names(&hide_emails(&post_text(&body, text)), &self.scrub);
             let author = hide_emails(&author);
             let body = scrub_names(&hide_emails(&clean_post_html(&body, &self.links)), &self.scrub);
+            let body = seen.mark(&body);
+            seen.add(&text);
             text_by_page.entry(page).or_default().push(PostText {
                 id: pid,
                 author: author.clone(),
@@ -1369,6 +1373,25 @@ fn thread_page_files(out: &Path) -> Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Temporary folder (inside the site being built) with one search index part's pages.
+const STAGING: &str = ".search-part";
+
+/// Fill `dir` with `pages` under their own relative paths: hard links, or copies where the
+/// file system has none.
+fn stage(out: &Path, pages: &[PathBuf], dir: &Path) -> Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)?; // left by a build that was stopped
+    }
+    pages.par_iter().try_for_each(|page| {
+        let to = dir.join(page.strip_prefix(out)?);
+        fs::create_dir_all(to.parent().unwrap_or(dir))?;
+        if fs::hard_link(page, &to).is_err() {
+            fs::copy(page, &to)?;
+        }
+        Ok(())
+    })
+}
+
 /// Index thread pages with Pagefind, `chunk` pages per index part, one part at a
 /// time so memory is released in between. Returns the number of pages added.
 fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<usize> {
@@ -1390,11 +1413,12 @@ fn build_search_index(out: &Path, files: &[PathBuf], chunk: usize) -> Result<usi
         total += rt.block_on(async {
             let config = PagefindServiceConfig::builder().force_language("en".to_string()).build();
             let mut index = PagefindIndex::new(Some(config))?;
-            for file in pages {
-                let rel = file.strip_prefix(out)?.parent().unwrap_or(Path::new(""));
-                let url = format!("/{}/", rel.to_string_lossy().replace('\\', "/"));
-                index.add_html_file(None, Some(url), fs::read_to_string(file)?).await?;
-            }
+            // Pagefind reads a folder on all cores; pages added one by one are compared with
+            // every page before them. So each part gets a temporary folder of links to its pages.
+            let staging = out.join(STAGING);
+            stage(out, pages, &staging)?;
+            index.add_directory(staging.to_string_lossy().to_string(), None).await?;
+            fs::remove_dir_all(&staging)?;
             index.write_files(Some(out.join(bundle_dir(part)).to_string_lossy().to_string())).await?;
             anyhow::Ok(pages.len())
         })?;
