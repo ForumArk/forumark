@@ -35,6 +35,37 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Write what is needed to make a pack somewhere else: only the differences with the pack
+    /// that is already there (--base), or without --base the whole pack, packed much tighter.
+    PackDiff {
+        /// The new pack.
+        #[arg(long)]
+        pack: PathBuf,
+        /// The pack the other side has now (must be exactly the same file).
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// The delta file to write.
+        #[arg(long)]
+        out: PathBuf,
+        /// zstd level (1-19): higher is smaller and slower.
+        #[arg(long, default_value_t = 12)]
+        level: i32,
+    },
+    /// Make a pack from a `pack-diff` file. The result is the same file, byte for byte
+    /// (checked with SHA-256); otherwise nothing is written and the command fails.
+    PackApply {
+        #[arg(long)]
+        delta: PathBuf,
+        /// The pack the delta was made against (never changed).
+        #[arg(long)]
+        base: Option<PathBuf>,
+        /// The pack to write (may replace an existing one).
+        #[arg(long)]
+        out: PathBuf,
+        /// CPU threads to use (0 = all).
+        #[arg(long, default_value_t = 0)]
+        jobs: usize,
+    },
     /// Import a forumscraper backup: a folder of JSON files, one per thread (searched recursively).
     ImportForumscraper {
         /// The backup folder.
@@ -483,6 +514,24 @@ fn main() -> Result<()> {
                 println!();
             }
             anyhow::ensure!(problems == 0, "{problems} problem(s) found: look at the example threads before publishing");
+        }
+        Cmd::PackDiff { pack, base, out, level } => {
+            let r = forumark::delta::diff(base.as_deref(), &pack, &out, level)?;
+            println!(
+                "delta {}: {} files unchanged, {} sent; {:.1} MB instead of {:.1} MB",
+                out.display(),
+                r.copied,
+                r.sent,
+                r.delta_bytes as f64 / 1e6,
+                r.pack_bytes as f64 / 1e6
+            );
+        }
+        Cmd::PackApply { delta, base, out, jobs } => {
+            if jobs > 0 {
+                rayon::ThreadPoolBuilder::new().num_threads(jobs).build_global()?;
+            }
+            let r = forumark::delta::apply(base.as_deref(), &delta, &out)?;
+            println!("made {}: {} files copied, {} new or changed, checksum ok", out.display(), r.copied, r.sent);
         }
         Cmd::Stats => {
             let s = Store::open(&cli.db)?.stats()?;
