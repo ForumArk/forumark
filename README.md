@@ -84,6 +84,19 @@ Open `site/index.html` through any web server (for example `python3 -m http.serv
 
 Try it small first: `forumark wayback fetch --limit 50` fetches just 50 pages so you can check the result.
 
+## Read an archive on your own computer
+
+`forumark pack` puts a finished archive in one file, and `forumark serve` lets you read it, search included, without unpacking it and without internet (pictures inside posts still come from the Wayback Machine):
+
+```bash
+forumark pack --dir site --out myforum.pack
+forumark serve myforum.pack --open       # or a folder full of packs
+```
+
+Only your own computer can open it, unless you add `--listen 0.0.0.0`.
+
+If you build with `--base /myforum/`, the same pack can sit next to others: every archive in the folder gets its own address.
+
 ## Other ways in
 
 If you saved pages yourself (for example with "Save page as…" in your browser), import them directly:

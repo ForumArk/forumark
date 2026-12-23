@@ -12,6 +12,7 @@ mod quotes;
 pub mod removals;
 pub mod sanitize;
 mod search_merge;
+pub mod serve;
 pub mod site;
 pub mod store;
 pub mod tidy;

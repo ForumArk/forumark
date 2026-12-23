@@ -66,6 +66,24 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         jobs: usize,
     },
+    /// Read archives on this computer: a small web server for pack files. Without a path it
+    /// uses the packs in the current folder. Works without internet (pictures in posts are
+    /// still loaded from the Wayback Machine).
+    Serve {
+        /// Pack files, a folder with packs, or a whole site folder (with _packs in it).
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+        /// Address to listen on. Only this computer can connect by default; 0.0.0.0 opens it
+        /// to your whole network.
+        #[arg(long, default_value = "127.0.0.1")]
+        listen: std::net::IpAddr,
+        /// Port (0 = any free one).
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Open the archive in your web browser.
+        #[arg(long)]
+        open: bool,
+    },
     /// Import a forumscraper backup: a folder of JSON files, one per thread (searched recursively).
     ImportForumscraper {
         /// The backup folder.
@@ -492,6 +510,7 @@ fn main() -> Result<()> {
                 println!("{status}: {n}");
             }
         }
+        Cmd::Serve { paths, listen, port, open } => forumark::serve::run(paths, (listen, port).into(), open)?,
         Cmd::Pack { dir, out } => {
             let r = forumark::pack::pack_dir(&dir, &out)?;
             println!(
