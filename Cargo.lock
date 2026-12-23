@@ -1040,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "forumark"
-version = "0.19.0"
+version = "0.20.0"
 dependencies = [
  "ammonia",
  "anyhow",
@@ -1048,10 +1048,14 @@ dependencies = [
  "clap",
  "encoding_rs",
  "flate2",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mimalloc",
  "minicbor",
  "minijinja",
  "pagefind",
+ "percent-encoding",
  "rayon",
  "reqwest",
  "rusqlite",
@@ -1365,6 +1369,7 @@ dependencies = [
  "http 1.5.0",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
