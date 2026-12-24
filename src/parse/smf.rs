@@ -335,7 +335,9 @@ fn pagination(root: ElementRef, form_start: Option<u32>) -> (u32, u32) {
     let mut total = 0;
     for area in &areas {
         if page == 0 {
-            if let Some(n) = first(*area, "span.current_page, strong, b").and_then(|e| text_of(e).parse::<u32>().ok()) {
+            // "1 ... 4 5 [6]": SMF 1 also puts the dots in bold, before the current page.
+            let current = area.select(&sel("span.current_page, strong, b")).map(text_of).find(|t| t.chars().any(|c| c != '.' && c != '…'));
+            if let Some(n) = current.and_then(|t| t.parse::<u32>().ok()) {
                 page = n;
             }
         }
@@ -412,5 +414,18 @@ mod tests {
         assert_eq!(date_from("« Reply #1 on: May 14, 2014, 09:10:32 PM »").as_deref(), Some("2014-05-14T21:10:32"));
         assert_eq!(date_from("May 14, 2014, 09:10:32 PM").as_deref(), Some("2014-05-14T21:10:32"));
         assert_eq!(date_from("#1 • Jun 3, 2005").as_deref(), Some("2005-06-03T00:00:00"));
+    }
+
+    #[test]
+    fn page_number_after_bold_dots() {
+        let pages = |links: &str| {
+            let doc = Html::parse_document(&format!("<table><tr><td class=\"middletext\">Pages: {links}</td></tr></table>"));
+            pagination(doc.root_element(), Some(150))
+        };
+        let late = "<a class=\"navPages\" href=\"?topic=9.0\">1</a> <b> ... </b><a class=\"navPages\" href=\"?topic=9.90\">4</a> <a class=\"navPages\" href=\"?topic=9.120\">5</a> [<b>6</b>]";
+        assert_eq!(pages(late), (6, 6));
+        assert_eq!(pages(&format!("{late} <a class=\"navPages\" href=\"?topic=9.180\">7</a>")), (6, 7));
+        let early = "<a class=\"navPages\" href=\"?topic=9.0\">1</a> [<b>2</b>] <b> ... </b><a class=\"navPages\" href=\"?topic=9.180\">7</a>";
+        assert_eq!(pages(early), (2, 7));
     }
 }
