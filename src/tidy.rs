@@ -414,6 +414,80 @@ pub fn ipb2_boxes(html: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Snitz Forums codes that a later forum showed as text (BikeRadar's posts from 2007 say
+/// `<blockquote id="quote"><font …>quote:<hr …><i>Originally posted by Bob</i>`) become a
+/// normal quote box. Only Snitz writes closing tags with an id, so nothing else matches.
+pub fn snitz_codes(html: &str) -> Cow<'_, str> {
+    if !html.contains("&lt;/font id=") && !html.contains("&lt;/blockquote id=") {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(i) = rest.find("&lt;") {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(end) = rest.find("&gt;").filter(|e| !rest[4..*e].contains(['<', '\n']) && !rest[4..*e].contains("&lt;")) else {
+            out.push_str("&lt;");
+            rest = &rest[4..];
+            continue;
+        };
+        let code = rest[4..end].replace("&quot;", "\"");
+        let after = &rest[end + 4..];
+        let name = code.split([' ', '=']).next().unwrap_or_default();
+        let known = match name {
+            "blockquote" if code.contains("id=\"quote\"") => Some("<blockquote>"),
+            "/blockquote" => Some("</blockquote>"),
+            "hr" if code.contains("id=\"quote\"") => Some(""),
+            "font" | "/font" => Some(""),
+            "i" => Some("<i>"),
+            "/i" => Some("</i>"),
+            "b" => Some("<b>"),
+            "/b" => Some("</b>"),
+            _ => None,
+        };
+        match known {
+            Some(tag) => {
+                out.push_str(tag);
+                rest = after;
+                // "quote:" + a line + "Originally posted by Bob": the box's heading.
+                if name == "font" {
+                    if let Some(r) = rest.strip_prefix("quote:") {
+                        rest = r;
+                    }
+                }
+            }
+            None => {
+                out.push_str(&rest[..end + 4]);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    let mut s = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    const HEAD: &str = "<blockquote><i>Originally posted by ";
+    while let Some(i) = rest.find(HEAD) {
+        let body = &rest[i + HEAD.len()..];
+        s.push_str(&rest[..i]);
+        rest = match body.find("</i>").filter(|e| !body[..*e].contains('<')) {
+            Some(e) => {
+                s.push_str(&format!("<blockquote><cite>Originally posted by {}</cite>", &body[..e]));
+                let mut r = body[e + 4..].trim_start();
+                while let Some(x) = r.strip_prefix("<br>").or_else(|| r.strip_prefix("<br />")) {
+                    r = x.trim_start();
+                }
+                r
+            }
+            None => {
+                s.push_str(HEAD);
+                body
+            }
+        };
+    }
+    s.push_str(rest);
+    Cow::Owned(s)
+}
+
 /// The inside of the `<div …>` that `html` starts with, and where the div ends.
 fn div_block(html: &str) -> Option<(&str, usize)> {
     let start = html.find('>')? + 1;
@@ -678,6 +752,22 @@ mod tests {
         // Cut off: nothing lost.
         let cut = r#"a<div class="quotetop">QUOTE</div><div class="quotemain">never closed"#;
         assert_eq!(ipb2_boxes(cut), cut);
+    }
+
+    #[test]
+    fn snitz_codes_become_a_quote_box() {
+        let html = r#"&lt;blockquote id="quote"&gt;&lt;font size="1" face="Verdana, Arial" id="quote"&gt;quote:&lt;hr height="1" noshade id="quote"&gt;&lt;i&gt;Originally posted by Bob&lt;/i&gt;<br><br>
+one &lt;two&gt;<br>&lt;hr height="1" noshade id="quote"&gt;&lt;/blockquote id="quote"&gt;&lt;/font id="quote"&gt;<br>yes"#;
+        assert_eq!(
+            snitz_codes(html),
+            "<blockquote><cite>Originally posted by Bob</cite>one &lt;two&gt;<br></blockquote><br>yes"
+        );
+        // Someone explaining HTML on another forum: left alone.
+        let talk = "use &lt;b&gt;bold&lt;/b&gt; or &lt;font size=1&gt;x&lt;/font&gt;";
+        assert_eq!(snitz_codes(talk), talk);
+        // Cut off or a lone "<": nothing lost.
+        let odd = r#"5 &lt; 6 é &lt;/font id="size1"&gt; a &lt;"#;
+        assert_eq!(snitz_codes(odd), "5 &lt; 6 é  a &lt;");
     }
 
     #[test]
