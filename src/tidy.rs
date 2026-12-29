@@ -488,6 +488,28 @@ pub fn snitz_codes(html: &str) -> Cow<'_, str> {
     Cow::Owned(s)
 }
 
+/// Vanilla spoilers (`<div class="Spoiler">`, `class="Spoiler spoiler"`) were folded shut by the
+/// forum's own script; here they would show openly. They become a `<details>` to click open.
+pub fn vanilla_spoilers(html: &str) -> Cow<'_, str> {
+    const OPEN: [&str; 2] = [r#"<div class="Spoiler">"#, r#"<div class="Spoiler spoiler">"#];
+    let next = |s: &str| OPEN.iter().filter_map(|o| s.find(o)).min();
+    if next(html).is_none() {
+        return Cow::Borrowed(html);
+    }
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    while let Some(i) = next(rest) {
+        let Some((inside, end)) = div_block(&rest[i..]) else { break };
+        out.push_str(&rest[..i]);
+        out.push_str("<details><summary>Spoiler</summary><div>");
+        out.push_str(&vanilla_spoilers(inside));
+        out.push_str("</div></details>");
+        rest = &rest[i + end..];
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
 /// The inside of the `<div …>` that `html` starts with, and where the div ends.
 fn div_block(html: &str) -> Option<(&str, usize)> {
     let start = html.find('>')? + 1;
@@ -653,6 +675,18 @@ pub fn fix_text(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vanilla_spoilers_fold_shut() {
+        assert_eq!(
+            vanilla_spoilers(r#"a<div class="Spoiler spoiler">x<div>y</div><div class="Spoiler">z</div></div>b"#),
+            "a<details><summary>Spoiler</summary><div>x<div>y</div><details><summary>Spoiler</summary><div>z</div></details></div></details>b"
+        );
+        // Never closed: left as it is, nothing lost.
+        let open = r#"a<div class="Spoiler">x"#;
+        assert_eq!(vanilla_spoilers(open), open);
+        assert!(matches!(vanilla_spoilers("a spoiler"), Cow::Borrowed(_)));
+    }
 
     #[test]
     fn phpbb_smilies() {

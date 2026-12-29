@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::embeds::embeds_to_links;
-use crate::tidy::{bbcode_images, drop_expand_links, drop_select_all, ipb2_boxes, snapback, smilies_to_emoji, snitz_codes, staff_notes};
+use crate::tidy::{bbcode_images, drop_expand_links, drop_select_all, ipb2_boxes, snapback, smilies_to_emoji, snitz_codes, staff_notes, vanilla_spoilers};
 
 use crate::urls::{
     IpbLink, PhpbbLink, SmfLink, VanillaLink, id_after, ipb_entry, ipb_link, normalize_path, page_number,
@@ -459,6 +459,7 @@ pub fn clean_post_html(html: &str, ctx: &LinkContext) -> String {
     let html = snapback(&html);
     let html = ipb2_boxes(&html);
     let html = snitz_codes(&html);
+    let html = vanilla_spoilers(&html);
     b.clean(&html).to_string().replace("<img ", "<img loading=\"lazy\" ")
 }
 
