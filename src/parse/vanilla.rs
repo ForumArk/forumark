@@ -189,7 +189,7 @@ fn page_title(root: ElementRef) -> Option<String> {
 
 /// Some Vanilla sites escape titles twice, so after parsing they still read "Q&amp;As".
 /// Undo one level for the common entities only (a real "&amp;" in a title is very rare).
-fn undo_double_escape(t: &str) -> String {
+pub(crate) fn undo_double_escape(t: &str) -> String {
     if !t.contains('&') {
         return t.to_string();
     }

@@ -233,7 +233,7 @@ impl Collection {
                 let url = v["canonicalUrl"].as_str().or(v["url"].as_str()).unwrap_or_default();
                 self.db
                     .prepare_cached("INSERT OR REPLACE INTO discussions VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")?
-                    .execute(params![id, category, text(&v, "name"), url, text(&v, "dateInserted"), user_id, name, text(&v, "body"), int(&v["countComments"])])?;
+                    .execute(params![id, category, crate::parse::vanilla::undo_double_escape(text(&v, "name")), url, text(&v, "dateInserted"), user_id, name, text(&v, "body"), int(&v["countComments"])])?;
             }
             (None, None, Some(id)) if v["urlcode"].is_string() || v["parentCategoryID"].is_number() => {
                 self.db
@@ -466,7 +466,7 @@ mod tests {
 
     fn discussion(id: i64, lang: &str, replies: i64) -> String {
         format!(
-            r#"{{"discussionID":{id},"name":"Add-ons & more","body":"Please <b>state</b> why.","categoryID":314,"dateInserted":"2014-05-21T23:51:26+00:00","insertUserID":46,"insertUser":{{"userID":46,"name":"opener"}},"countComments":{replies},"url":"https://f.example/{lang}/discussion/{id}/add-ons-more"}}"#
+            r#"{{"discussionID":{id},"name":"Add-ons &amp; more","body":"Please <b>state</b> why.","categoryID":314,"dateInserted":"2014-05-21T23:51:26+00:00","insertUserID":46,"insertUser":{{"userID":46,"name":"opener"}},"countComments":{replies},"url":"https://f.example/{lang}/discussion/{id}/add-ons-more"}}"#
         )
     }
 
