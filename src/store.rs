@@ -133,11 +133,11 @@ impl Store {
             forums: count("forums")?,
             threads: count("threads")?,
             posts: count("posts")?,
-            // Some old boards hid member numbers from guests: count the names then.
-            users: match count("users")? {
-                0 => conn.query_row("SELECT COUNT(DISTINCT author_name) FROM posts", [], |r| r.get(0))?,
-                n => n,
-            },
+            // Many boards hid member numbers or pages from guests, so the members table can be
+            // nearly empty (Bethesda: 446 members, 157,520 names on posts). Never show fewer
+            // members than there are names on posts.
+            users: count("users")?
+                .max(conn.query_row("SELECT COUNT(DISTINCT author_name) FROM posts", [], |r| r.get(0))?),
             attachments: count("attachments")?,
             captures: count("captures")?,
         })

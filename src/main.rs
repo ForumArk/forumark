@@ -35,6 +35,18 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Replace one file inside a pack, in place (e.g. a rewritten about/index.html).
+    PackSet {
+        /// The pack to change.
+        #[arg(long)]
+        pack: PathBuf,
+        /// The file's path inside the archive, e.g. about/index.html. It must exist already.
+        #[arg(long)]
+        path: String,
+        /// The new contents.
+        #[arg(long)]
+        file: PathBuf,
+    },
     /// Write what is needed to make a pack somewhere else: only the differences with the pack
     /// that is already there (--base), or without --base the whole pack, packed much tighter.
     PackDiff {
@@ -520,6 +532,10 @@ fn main() -> Result<()> {
                 r.bytes_in as f64 / 1e6,
                 r.bytes_out as f64 / 1e6
             );
+        }
+        Cmd::PackSet { pack, path, file } => {
+            forumark::pack::set_file(&pack, &path, &file)?;
+            println!("{}: {path} replaced", pack.display());
         }
         Cmd::Check => {
             let found = forumark::check::check(&cli.db)?;

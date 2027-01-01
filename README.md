@@ -1,7 +1,5 @@
 # Forum Ark
 
-**Forums shut down. Their knowledge doesn't have to.**
-
 Forum Ark turns a forum into a permanent, searchable **static website**: plain HTML files you can host anywhere (a cheap web host, GitHub Pages, a USB stick) that will still work in 20 years. No database, no server code, no accounts.
 
 It can rebuild a forum that is already gone, from the copies saved by the Internet Archive's **Wayback Machine**.

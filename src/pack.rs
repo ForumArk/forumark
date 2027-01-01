@@ -94,13 +94,19 @@ fn read_row(dir: &Path, file: &Path) -> Result<Row> {
     let path = file.strip_prefix(dir)?.to_string_lossy().replace('\\', "/");
     let raw = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
     let (raw_len, etag) = (raw.len(), etag(&raw));
-    if compressible(&path) && raw_len > 200 {
-        let z = gzip(&raw)?;
-        if z.len() < raw_len {
-            return Ok(Row { path, data: z, gzip: true, etag, raw_len });
+    let (data, gzip) = stored(&path, &raw)?;
+    Ok(Row { path, data, gzip, etag, raw_len })
+}
+
+/// The bytes a pack keeps for a file, and whether they are compressed.
+fn stored(path: &str, raw: &[u8]) -> Result<(Vec<u8>, bool)> {
+    if compressible(path) && raw.len() > 200 {
+        let z = gzip(raw)?;
+        if z.len() < raw.len() {
+            return Ok((z, true));
         }
     }
-    Ok(Row { path, data: raw, gzip: false, etag, raw_len })
+    Ok((raw.to_vec(), false))
 }
 
 /// Writes a pack: `create`, `insert` every row in order, `finish`. The file depends only on
@@ -173,6 +179,26 @@ pub fn pack_dir(dir: &Path, out: &Path) -> Result<PackReport> {
     Ok(report)
 }
 
+/// Replace one file inside an existing pack, in place: for a changed text, where rebuilding
+/// (and uploading) the whole archive would be a waste. Only files the pack already has. The
+/// same pack changed by the same forumark gives the same bytes, so a copy elsewhere can be
+/// changed the same way and compared by checksum.
+pub fn set_file(pack: &Path, path: &str, file: &Path) -> Result<()> {
+    let raw = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+    let (data, gzipped) = stored(path, &raw)?;
+    let conn = Connection::open_with_flags(pack, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .with_context(|| format!("opening {}", pack.display()))?;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    let n = conn.execute(
+        "UPDATE files SET data = ?2, gzip = ?3, etag = ?4 WHERE path = ?1",
+        params![path, data, gzipped as i64, etag(&raw)],
+    )?;
+    if n != 1 {
+        bail!("{} has no file {path}", pack.display());
+    }
+    Ok(())
+}
+
 /// Read one file back out of a pack, uncompressed (`None` if the pack doesn't have it).
 pub fn read_file(pack: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     let conn = Connection::open_with_flags(pack, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -212,5 +238,19 @@ mod tests {
             conn.prepare("SELECT path, gzip FROM files ORDER BY path").unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().map(|r| r.unwrap()).collect();
         assert_eq!(gz, [("index.html".into(), 1), ("pagefind/x.pf_fragment".into(), 0), ("threads/12/page-2/index.html".into(), 1)]);
         assert!(!dir.path().join("a.pack.tmp").exists());
+
+        // Changing one file: the same on every copy, and everything else stays.
+        let copy = dir.path().join("b.pack");
+        fs::copy(&out, &copy).unwrap();
+        let new = dir.path().join("new.html");
+        let text = "<p>Another text</p>".repeat(80);
+        fs::write(&new, &text).unwrap();
+        for p in [&out, &copy] {
+            set_file(p, "index.html", &new).unwrap();
+            assert!(set_file(p, "nope.html", &new).is_err());
+        }
+        assert_eq!(fs::read(&out).unwrap(), fs::read(&copy).unwrap());
+        assert_eq!(read_file(&out, "index.html").unwrap().unwrap(), text.as_bytes());
+        assert_eq!(read_file(&out, "threads/12/page-2/index.html").unwrap().unwrap(), page.as_bytes());
     }
 }
