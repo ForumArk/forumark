@@ -64,7 +64,6 @@ h1, .thread-list-simple { overflow-wrap: anywhere; } /* long addresses as titles
 /* Posts: author column on wide screens, compact header on phones */
 .post { display: grid; grid-template-columns: 11rem 1fr; margin: 1rem 0; overflow: hidden; }
 .post-author { padding: 1rem; background: var(--panel-2); border-right: 1px solid var(--line); text-align: center; display: flex; flex-direction: column; align-items: center; gap: .5rem; }
-.avatar { display: grid; place-items: center; width: 3.5rem; height: 3.5rem; border-radius: 50%; background: var(--accent-soft); color: var(--accent); font-weight: 700; font-size: 1.4rem; }
 .author { font-weight: 600; overflow-wrap: anywhere; }
 .post-main { min-width: 0; }
 .post-meta { padding: .5rem 1rem; border-bottom: 1px solid var(--line); }
@@ -130,11 +129,10 @@ h1, .thread-list-simple { overflow-wrap: anywhere; } /* long addresses as titles
   .on-home .site-name, .on-home .home-link { display: none; }
   .on-home .phone-home { display: inline-flex; }
   .post { grid-template-columns: 1fr; }
-  .post-author { flex-direction: row; text-align: left; padding: .6rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); }
-  .avatar { width: 2rem; height: 2rem; font-size: 1rem; }
+  .post-author { flex-direction: row; text-align: left; padding: .6rem 10rem .6rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); }
   .post-meta { position: absolute; right: 0; top: 0; border: 0; } /* date moves into the author row */
   .post { position: relative; }
-  .post-meta { padding: .85rem 1rem; }
+  .post-meta { padding: .6rem 1rem; } /* as .post-author: name and date on one line */
   .thread-list th:nth-child(2), .thread-list td:nth-child(2), .thread-list th:nth-child(4), .thread-list td:nth-child(4) { display: none; }
 }
 

@@ -15,7 +15,6 @@
 {% for p in posts %}
 <section class="post" id="post-{{ p.id }}">
   <aside class="post-author" data-pagefind-ignore>
-    <span class="avatar" aria-hidden="true">{{ p.author[:1]|upper }}</span>
     <span class="author">{% if p.author_href %}<a href="{{ p.author_href }}">{{ p.author }}</a>{% else %}{{ p.author }}{% endif %}</span>
   </aside>
   <div class="post-main">
