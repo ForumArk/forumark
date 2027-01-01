@@ -22,7 +22,7 @@
 {% endif %}
 {% for cat in categories %}
 <section class="category">
-  <h2>{{ cat.title }}</h2>
+  <h2>{% if cat.href %}<a href="{{ cat.href }}">{{ cat.title }}</a>{% else %}{{ cat.title }}{% endif %}</h2>
   <ul class="forum-list">
   {% for f in cat.forums %}<li><a href="{{ f.href }}">{{ f.title }}</a> <span class="count">{{ f.threads|num }} thread{% if f.threads != 1 %}s{% endif %}</span></li>{% endfor %}
   </ul>

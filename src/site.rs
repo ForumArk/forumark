@@ -745,6 +745,8 @@ impl<'a> Builder<'a> {
         #[derive(Serialize)]
         struct Category {
             title: String,
+            /// The board's own page, if it has threads besides the boards below it.
+            href: Option<String>,
             forums: Vec<ForumLink>,
         }
         let mut categories = Vec::new();
@@ -752,13 +754,14 @@ impl<'a> Builder<'a> {
         for root in self.children(None) {
             let kids = self.saved_children(root.id);
             if !kids.is_empty() {
-                categories.push(Category { title: root.title.clone(), forums: kids });
+                let own = self.thread_counts.get(&root.id).is_some_and(|n| *n > 0);
+                categories.push(Category { title: root.title.clone(), href: own.then(|| self.forum_href(root, 1)), forums: kids });
             } else if self.subtree_thread_count(root.id) > 0 {
                 loose.push(self.forum_link(root));
             }
         }
         if !loose.is_empty() {
-            categories.push(Category { title: "Other boards".into(), forums: loose });
+            categories.push(Category { title: "Other boards".into(), href: None, forums: loose });
         }
         let stats = Store::stats_of(self.conn)?;
         let description = format!(

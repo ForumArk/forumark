@@ -290,6 +290,7 @@ fn empty_boards_are_hidden_but_keep_their_page() {
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1234)
            INSERT INTO threads SELECT i, 3, 'Crash ' || i, '/topic/' || i || '-t/', 'a', 1, 'x' FROM n;
          INSERT INTO threads VALUES (2000, 6, 'Brink crash', '/topic/2000-t/', 'a', 1, 'x');
+         INSERT INTO threads VALUES (2002, 4, 'Brink itself', '/topic/2002-t/', 'a', 1, 'x');
          INSERT INTO threads VALUES (2001, 5, 'Brink talk', '/topic/2001-t/', 'a', 1, 'x');
          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
            INSERT INTO posts SELECT i, 1, 1, i, NULL, 'a', '2015-01-01T00:00:00', '<p>hi</p>', 'hi', 'x', 'u' FROM n;
@@ -311,6 +312,9 @@ fn empty_boards_are_hidden_but_keep_their_page() {
     assert!(home.contains("19 replies · Brink › PC"));
     assert!(home.contains("14 replies · Brink Hardware<"));
     assert!(!home.contains("QuakeCon") && !home.contains("Dawnguard") && !home.contains(">0 threads</span></li>"));
+    // A heading is a link when that board has threads of its own.
+    assert!(home.contains(r#"<h2><a href="/rm/forums/4/">Brink</a></h2>"#));
+    assert!(home.contains("<h2>V - Skyrim / Skyrim Special Edition</h2>"));
     // The archive's own link comes first: page.js reads the base address from it.
     let (own, main_site) = (home.find(r#"class="site-name" href="/rm/""#).unwrap(), home.find("phone-home").unwrap());
     assert!(own < main_site);
