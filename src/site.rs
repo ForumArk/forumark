@@ -387,6 +387,26 @@ fn is_game_or_nsfw_thread(title: &str) -> bool {
         .any(|k| t.contains(k))
 }
 
+/// "PC", "Xbox 360", "PC/Mac – EU": says nothing without the board above it.
+fn is_platform_name(title: &str) -> bool {
+    let t = title.to_lowercase();
+    let mut words = t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).peekable();
+    words.peek().is_some()
+        && words.all(|w| {
+            ["pc", "mac", "windows", "xbox", "playstation", "ps2", "ps3", "ps4", "ps5", "wii", "switch", "console", "360", "one", "2", "3", "4", "5", "na", "eu"]
+                .contains(&w)
+        })
+}
+
+/// "V - Skyrim / Skyrim Special Edition" -> "Skyrim", for in front of another board's name.
+fn short_board_title(title: &str) -> &str {
+    let t = title.split(" / ").next().unwrap_or(title).trim();
+    match t.split_once(" - ") {
+        Some((n, rest)) if !n.is_empty() && n.chars().all(|c| "IVX".contains(c)) => rest.trim(),
+        _ => t,
+    }
+}
+
 /// 12345 -> "12,345".
 fn group_digits(n: i64) -> String {
     let s = n.abs().to_string();
@@ -450,6 +470,7 @@ fn env() -> Result<Environment<'static>> {
         }
         Ok(())
     });
+    env.add_filter("num", group_digits);
     env.add_template("base.html", include_str!("../templates/base.html"))?;
     env.add_template("macros.html", include_str!("../templates/macros.html"))?;
     env.add_template("index.html", include_str!("../templates/index.html"))?;
@@ -610,6 +631,42 @@ impl<'a> Renderer<'a> {
         ForumLink { title: f.title.clone(), href: self.forum_href(f, 1), threads: self.subtree_thread_count(f.id) }
     }
 
+    /// The boards directly under one that have threads, for lists. Empty ones are left out there,
+    /// but keep their page: old links and breadcrumbs point to it.
+    fn saved_children(&self, parent: i64) -> Vec<ForumLink> {
+        self.children(Some(parent)).iter().map(|c| self.forum_link(c)).filter(|l| l.threads > 0).collect()
+    }
+
+    /// A board's name for where it stands alone: "PC" becomes "Skyrim › PC" if the forum has more
+    /// boards called that. Above it stands the game or section (two levels up) if that tells
+    /// them apart, otherwise the nearest board above that does.
+    fn clear_board_title(&self, f: &ForumRow) -> String {
+        let same = |a: &str, b: &str| a.trim().to_lowercase() == b.trim().to_lowercase();
+        let above = |f: &ForumRow| -> Vec<&ForumRow> {
+            std::iter::successors(f.parent_id.and_then(|p| self.forums.get(&p)), |f| f.parent_id.and_then(|p| self.forums.get(&p)))
+                .take(32)
+                .collect()
+        };
+        let twins: Vec<&ForumRow> = self.forums.values().filter(|o| o.id != f.id && same(&o.title, &f.title) && self.subtree_thread_count(o.id) > 0).collect();
+        if twins.is_empty() && !is_platform_name(&f.title) {
+            return f.title.clone();
+        }
+        let chain = above(f);
+        let twin_chains: Vec<Vec<i64>> = twins.iter().map(|t| above(t).iter().map(|a| a.id).collect()).collect();
+        let order = [1, 0].into_iter().chain(2..chain.len());
+        // For a platform the game is enough, even if the game has two boards for it.
+        let platform = is_platform_name(&f.title);
+        let best = order.filter_map(|i| Some((i, chain.get(i)?))).find(|(i, a)| {
+            !same(&a.title, &f.title)
+                && (platform && *i == 1 || !twin_chains.iter().any(|c| c.contains(&a.id)))
+                && self.forums.values().filter(|o| same(&o.title, &a.title)).count() == 1
+        });
+        match best {
+            Some((_, a)) => format!("{} › {}", short_board_title(&a.title), f.title),
+            None => f.title.clone(),
+        }
+    }
+
     /// The link-preview title: the page's `<title>` (already escaped) without the site name,
     /// which previews show separately as og:site_name.
     fn og_title(&self, html: &str) -> String {
@@ -668,7 +725,7 @@ impl<'a> Builder<'a> {
         let name = self.opts.title.trim_end_matches(" Archive").to_string();
         let description = format!(
             "About the {name}: its history, how it closed and what this archive of {} threads holds.",
-            stats.threads
+            group_digits(stats.threads)
         );
         let ctx = context! {
             site => v(self.site()),
@@ -693,14 +750,11 @@ impl<'a> Builder<'a> {
         let mut categories = Vec::new();
         let mut loose = Vec::new();
         for root in self.children(None) {
-            let kids = self.children(Some(root.id));
-            if kids.is_empty() {
+            let kids = self.saved_children(root.id);
+            if !kids.is_empty() {
+                categories.push(Category { title: root.title.clone(), forums: kids });
+            } else if self.subtree_thread_count(root.id) > 0 {
                 loose.push(self.forum_link(root));
-            } else {
-                categories.push(Category {
-                    title: root.title.clone(),
-                    forums: kids.iter().map(|k| self.forum_link(k)).collect(),
-                });
             }
         }
         if !loose.is_empty() {
@@ -710,8 +764,8 @@ impl<'a> Builder<'a> {
         let description = format!(
             "Read-only archive of the {}: {} threads and {} posts, searchable, with no account needed.",
             self.opts.title.trim_end_matches(" Archive"),
-            stats.threads,
-            stats.posts
+            group_digits(stats.threads),
+            group_digits(stats.posts)
         );
         let ctx = context! {
             site => v(self.site()),
@@ -767,7 +821,7 @@ impl<'a> Builder<'a> {
             out.push(PopularThread {
                 title,
                 href: local_href(&self.opts.base, "threads", id, 1),
-                board: chain.first().map(|f| f.title.clone()).unwrap_or_default(),
+                board: chain.first().map(|f| self.clear_board_title(f)).unwrap_or_default(),
                 size,
             });
             if out.len() == n {
@@ -816,7 +870,9 @@ impl<'a> Builder<'a> {
                     Ok(Row { title: fix_text(r.get(1)?), href, author: hide_emails(&r.get::<_, String>(3)?), posts: n, last: display_date(last.as_deref()) })
                 })?
                 .collect::<rusqlite::Result<_>>()?;
-            let subforums: Vec<ForumLink> = self.children(Some(id)).iter().map(|c| self.forum_link(c)).collect();
+            let subforums = self.saved_children(id);
+            let nothing_saved = rows.is_empty() && subforums.is_empty();
+            let original = self.links.wayback(&self.links.original(&f.path), false);
             let per = self.opts.threads_per_page.max(1);
             let total = rows.len().div_ceil(per).max(1) as u32;
             let mut chunks: Vec<&[Row]> = rows.chunks(per).collect();
@@ -833,14 +889,14 @@ impl<'a> Builder<'a> {
                 let ctx = context! {
                     site => v(self.site()),
                     crumbs => v(crumbs.clone()),
-                    forum => v(context! { title => f.title.clone() }),
+                    forum => v(context! { title => f.title.clone(), original => original.clone() }),
                     subforums => v(if page == 1 { subforums.iter().collect::<Vec<_>>() } else { vec![] }),
                     threads => v(chunk),
                     pager => v(p),
                 };
                 let dir = self.forum_href(&f, page).trim_start_matches(&self.opts.base).to_string();
                 let description = format!("Archived threads from the {} board of the {}.", f.title, self.opts.title);
-                self.render("forum.html", &dir, ctx, PageMeta { description: Some(description), ..Default::default() })?;
+                self.render("forum.html", &dir, ctx, PageMeta { description: Some(description), noindex: nothing_saved, ..Default::default() })?;
             }
         }
         Ok(())
@@ -967,10 +1023,10 @@ impl<'a> Renderer<'a> {
             // the thread was instead.
             let complete = text_by_page.len() as u32 >= total_pages.max(1);
             let replies = match (complete, posts.saturating_sub(1)) {
-                (false, _) => format!("{} pages", total_pages.max(1)),
+                (false, _) => format!("{} pages", group_digits(total_pages.max(1).into())),
                 (true, 0) => String::new(),
                 (true, 1) => "1 reply".to_string(),
-                (true, n) => format!("{n} replies"),
+                (true, n) => format!("{} replies", group_digits(n as i64)),
             };
             [replies, span].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ")
         };
@@ -1158,7 +1214,7 @@ impl<'a> Builder<'a> {
                     group => v(context! { title => name.clone(), board => self.forum_href(&forum, 1) }),
                     threads => v(rows),
                 };
-                let description = format!("A–Z list of all {count} {name} threads in the {}.", self.opts.title);
+                let description = format!("A–Z list of all {} {name} threads in the {}.", group_digits(count as i64), self.opts.title);
                 self.render("collection_group.html", &dir, ctx, PageMeta { description: Some(description), ..Default::default() })?;
                 groups.push(GroupLink { title: name, href, threads: count });
             }
@@ -1175,7 +1231,7 @@ impl<'a> Builder<'a> {
                 collection => v(context! { title => c.title.clone(), threads => total }),
                 groups => v(groups),
             };
-            let description = format!("{}: {total} threads from the {}, listed A–Z.", c.title, self.opts.title);
+            let description = format!("{}: {} threads from the {}, listed A–Z.", c.title, group_digits(total as i64), self.opts.title);
             self.render("collection.html", &c.slug, ctx, PageMeta { description: Some(description), ..Default::default() })?;
         }
         Ok(())
@@ -1586,6 +1642,19 @@ mod tests {
             assert!(!dir.join(gone).exists());
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn board_names_for_labels() {
+        for t in ["PC", "Xbox 360", "PC/Mac – EU", "PlayStation 4"] {
+            assert!(is_platform_name(t), "{t}");
+        }
+        for t in ["Windows XP Professional", "PC & Technical Issues", "General", "", "–"] {
+            assert!(!is_platform_name(t), "{t}");
+        }
+        assert_eq!(short_board_title("V - Skyrim / Skyrim Special Edition"), "Skyrim");
+        assert_eq!(short_board_title("Tekken 7 / Tekken 7:FR"), "Tekken 7");
+        assert_eq!(short_board_title("The Evil Within - Hardware & Software Issues"), "The Evil Within - Hardware & Software Issues");
     }
 
     #[test]

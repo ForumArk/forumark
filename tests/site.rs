@@ -273,3 +273,56 @@ fn a_last_page_that_no_longer_exists_is_not_called_missing() {
     store.conn().execute("INSERT INTO wayback_queue VALUES (?1, '', '', 'ok')", [format!("/threads/4242/page-{}", n + 2)]).unwrap();
     assert_eq!(missing(), before + 1);
 }
+
+#[test]
+fn empty_boards_are_hidden_but_keep_their_page() {
+    let store = Store::open_in_memory().unwrap();
+    let c = store.conn();
+    c.execute_batch(
+        "INSERT INTO forums VALUES (1, 'V - Skyrim / Skyrim Special Edition', '/forum/1-skyrim/', NULL, 'x');
+         INSERT INTO forums VALUES (2, 'Skyrim Hardware', '/forum/2-hw/', 1, 'x');
+         INSERT INTO forums VALUES (3, 'PC', '/forum/3-pc/', 2, 'x');
+         INSERT INTO forums VALUES (4, 'Brink', '/forum/4-brink/', NULL, 'x');
+         INSERT INTO forums VALUES (5, 'Brink Hardware', '/forum/5-hw/', 4, 'x');
+         INSERT INTO forums VALUES (6, 'PC', '/forum/6-pc/', 5, 'x');
+         INSERT INTO forums VALUES (7, 'Dawnguard', '/forum/7-dawnguard/', 1, 'x');
+         INSERT INTO forums VALUES (8, 'QuakeCon', '/forum/8-quakecon/', NULL, 'x');
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1234)
+           INSERT INTO threads SELECT i, 3, 'Crash ' || i, '/topic/' || i || '-t/', 'a', 1, 'x' FROM n;
+         INSERT INTO threads VALUES (2000, 6, 'Brink crash', '/topic/2000-t/', 'a', 1, 'x');
+         INSERT INTO threads VALUES (2001, 5, 'Brink talk', '/topic/2001-t/', 'a', 1, 'x');
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
+           INSERT INTO posts SELECT i, 1, 1, i, NULL, 'a', '2015-01-01T00:00:00', '<p>hi</p>', 'hi', 'x', 'u' FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20)
+           INSERT INTO posts SELECT 3000 + i, 2000, 1, i, NULL, 'a', '2015-01-01T00:00:00', '<p>hi</p>', 'hi', 'x', 'u' FROM n;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 15)
+           INSERT INTO posts SELECT 4000 + i, 2001, 1, i, NULL, 'a', '2015-01-01T00:00:00', '<p>hi</p>', 'hi', 'x', 'u' FROM n;",
+    )
+    .unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let mut opts = options(out.path());
+    opts.home_url = Some("/".into());
+    build(&store, &opts).unwrap();
+    let read = |p: &str| std::fs::read_to_string(out.path().join(p).join("index.html")).unwrap();
+
+    let home = read("");
+    assert!(home.contains("1,234 threads</span>"));
+    assert!(home.contains("1,499 replies · Skyrim › PC"));
+    assert!(home.contains("19 replies · Brink › PC"));
+    assert!(home.contains("14 replies · Brink Hardware<"));
+    assert!(!home.contains("QuakeCon") && !home.contains("Dawnguard") && !home.contains(">0 threads</span></li>"));
+    // The archive's own link comes first: page.js reads the base address from it.
+    let (own, main_site) = (home.find(r#"class="site-name" href="/rm/""#).unwrap(), home.find("phone-home").unwrap());
+    assert!(own < main_site);
+    assert!(!read("threads/1").contains("phone-home"));
+
+    // Links to an empty board still work, and its page says why there is nothing.
+    let empty = read("forums/8");
+    assert!(empty.contains("No threads from this board were saved."));
+    assert!(empty.contains("https://web.archive.org/web/2/https://forums.example.com/forum/8-quakecon/"));
+    assert!(empty.contains(r#"content="noindex""#) && !empty.contains("<table"));
+    let parent = read("forums/1");
+    assert!(parent.contains("Skyrim Hardware") && !parent.contains("Dawnguard"));
+    assert!(!parent.contains("<table") && !parent.contains("were saved"));
+    assert!(read("forums/3").contains("<td>1,500</td>"));
+}

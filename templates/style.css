@@ -1,4 +1,4 @@
-/* Forum Ark: style A, "Classic".
+/* Forum Ark.
    Light grey page, white panels, a blue accent. Plain system fonts. */
 :root {
   --bg: #f3f4f6; --panel: #ffffff; --panel-2: #f8f9fb; --text: #1f2328; --muted: #656d76;
@@ -30,12 +30,17 @@ h2 { font-size: 1.1rem; margin: 0; }
 .header-row { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 3.5rem; }
 .site-name { display: inline-flex; align-items: center; gap: .5rem; font-weight: 700; color: var(--text); font-size: 1.05rem; }
 .site-name:hover { text-decoration: none; }
+.phone-home { display: none; }
+/* The bar stays one line: a long archive name is cut off with "…". */
+.site-name { min-width: 0; }
+.site-name .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .logo-icon { width: 1.5rem; height: 1.5rem; flex: none; color: var(--accent); }
-.header-nav { display: flex; align-items: center; gap: 1rem; font-size: .95rem; }
+.header-nav { display: flex; flex: none; align-items: center; gap: 1rem; font-size: .95rem; white-space: nowrap; }
 .header-search input { font: inherit; padding: .35rem .6rem; width: 15rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); color: var(--text); }
 .search-link-mobile { display: none; }
 .crumbs { margin: 1rem 0 .25rem; font-size: .9rem; color: var(--muted); }
 main { padding-bottom: 2rem; }
+h1, .thread-list-simple { overflow-wrap: anywhere; } /* long addresses as titles */
 .summary, .count, .date { color: var(--muted); font-size: .9rem; }
 
 /* Panels */
@@ -48,6 +53,7 @@ main { padding-bottom: 2rem; }
 .category .forum-list { border: 0; border-radius: 0; }
 .forum-list li { display: flex; justify-content: space-between; gap: 1rem; padding: .7rem 1rem; border-top: 1px solid var(--line); }
 .forum-list li:first-child { border-top: 0; }
+.forum-list .count { white-space: nowrap; } .popular .count { white-space: normal; } /* popular: a board name too */
 
 .thread-list { width: 100%; border-collapse: separate; border-spacing: 0; overflow: hidden; }
 .thread-list th { background: var(--panel-2); font-size: .85rem; color: var(--muted); font-weight: 600; }
@@ -119,6 +125,10 @@ main { padding-bottom: 2rem; }
 @media (max-width: 44rem) {
   .popular .forum-list li { flex-direction: column; gap: .15rem; }
   .header-search { display: none; } .search-link-mobile { display: inline; }
+  .header-row { gap: .75rem; }
+  .header-nav { gap: .75rem; font-size: .9rem; }
+  .on-home .site-name, .on-home .home-link { display: none; }
+  .on-home .phone-home { display: inline-flex; }
   .post { grid-template-columns: 1fr; }
   .post-author { flex-direction: row; text-align: left; padding: .6rem 1rem; border-right: 0; border-bottom: 1px solid var(--line); }
   .avatar { width: 2rem; height: 2rem; font-size: 1rem; }
@@ -127,6 +137,8 @@ main { padding-bottom: 2rem; }
   .post-meta { padding: .85rem 1rem; }
   .thread-list th:nth-child(2), .thread-list td:nth-child(2), .thread-list th:nth-child(4), .thread-list td:nth-child(4) { display: none; }
 }
+
+@media (max-width: 23.4rem) { .header-nav .home-link { display: none; } } /* also in the footer */
 
 /* XenForo quote chrome kept in archived posts: the expand toggle does nothing here. */
 .post-body .bbCodeBlock-expandLink, .post-body .bbCodeBlock-shrinkLink, .post-body .quoteExpand { display: none; }

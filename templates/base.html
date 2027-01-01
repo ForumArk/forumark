@@ -32,9 +32,9 @@
 <link rel="icon" href="{{ site.base }}assets/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-<header class="site-header">
+<header class="site-header{% block header_class %}{% endblock %}">
   <div class="wrap header-row">
-    <a class="site-name" href="{{ site.base }}"><svg class="logo-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 19h24l-3 7H7z" fill="currentColor"/><path d="M16 4v13M16 5l8 10h-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>{{ site.title }}</a>
+    <a class="site-name" href="{{ site.base }}"><svg class="logo-icon" viewBox="0 0 32 32" aria-hidden="true"><path d="M4 19h24l-3 7H7z" fill="currentColor"/><path d="M16 4v13M16 5l8 10h-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg><span class="name">{{ site.title }}</span></a>{% block phone_home %}{% endblock %}
     <nav class="header-nav">
       {% if site.home_url %}<a href="{{ site.home_url }}" class="home-link" title="All archives">{{ site.site_name or "All archives" }}</a>{% endif %}
       <form class="header-search" action="{{ site.base }}search/" role="search">

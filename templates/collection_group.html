@@ -2,7 +2,7 @@
 {% block title %}{{ group.title }} A–Z · {{ collection.title }} · {{ site.title }}{% endblock %}
 {% block main %}
 <h1>{{ group.title }}</h1>
-<p class="summary">{{ threads|length }} threads, A–Z · <a href="{{ group.board }}">browse the board by date</a></p>
+<p class="summary">{{ threads|length|num }} threads, A–Z · <a href="{{ group.board }}">browse the board by date</a></p>
 <div class="az-filter">
   <label for="az-filter-input">Filter by title or author</label>
   <input type="search" id="az-filter-input" placeholder="e.g. battle, lighting, Yanfly" autocomplete="off">
@@ -11,7 +11,7 @@
 <table class="thread-list az-list">
 <thead><tr><th>Thread</th><th>Started by</th><th>Started</th><th>Replies</th></tr></thead>
 <tbody>
-{% for t in threads %}<tr><td><a href="{{ t.href }}"{% if not t.archived %} rel="nofollow" title="Not archived yet: opens the Wayback Machine"{% endif %}>{{ t.title }}</a>{% if not t.archived %} <span class="ext" aria-hidden="true">↗</span>{% endif %}</td><td>{{ t.author }}</td><td>{{ t.started }}</td><td>{% if t.archived %}{{ t.replies }}{% endif %}</td></tr>{% endfor %}
+{% for t in threads %}<tr><td><a href="{{ t.href }}"{% if not t.archived %} rel="nofollow" title="Not archived yet: opens the Wayback Machine"{% endif %}>{{ t.title }}</a>{% if not t.archived %} <span class="ext" aria-hidden="true">↗</span>{% endif %}</td><td>{{ t.author }}</td><td>{{ t.started }}</td><td>{% if t.archived %}{{ t.replies|num }}{% endif %}</td></tr>{% endfor %}
 </tbody>
 </table>
 <script>
@@ -29,7 +29,7 @@
       r.hidden = !ok;
       if (ok) shown++;
     });
-    count.textContent = words.length ? shown + ' of ' + rows.length : '';
+    count.textContent = words.length ? shown.toLocaleString('en') + ' of ' + rows.length.toLocaleString('en') : '';
   });
 })();
 </script>
